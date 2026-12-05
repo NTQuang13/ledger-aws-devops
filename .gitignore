@@ -1,0 +1,6 @@
+.env
+.env.*
+!.env.example
+node_modules/
+/app/web/build/
+npm-debug.log*
