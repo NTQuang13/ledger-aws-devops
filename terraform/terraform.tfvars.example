@@ -1,0 +1,5 @@
+aws_region = "ap-southeast-1"
+
+# Replace this documentation address with your public IPv4 address.
+app_allowed_cidr = "203.0.113.10/32"
+

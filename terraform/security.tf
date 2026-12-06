@@ -1,0 +1,50 @@
+locals {
+  app_web_port = 8080
+}
+
+resource "aws_security_group" "server" {
+  for_each = toset(keys(local.servers))
+
+  name        = "${local.project_name}-${each.key}"
+  description = "Network access for the ${each.key} server"
+  vpc_id      = aws_vpc.this.id
+  tags        = { Name = "${local.project_name}-${each.key}" }
+}
+
+resource "aws_vpc_security_group_egress_rule" "outbound" {
+  for_each = toset(keys(local.servers))
+
+  security_group_id = aws_security_group.server[each.key].id
+  description       = "Outbound IPv4 for updates, registries, SSM and internal traffic"
+  ip_protocol       = "-1"
+  cidr_ipv4         = "0.0.0.0/0"
+}
+
+resource "aws_vpc_security_group_ingress_rule" "app_web" {
+  security_group_id = aws_security_group.server["app"].id
+  description       = "Ledger web access from the operator"
+  ip_protocol       = "tcp"
+  from_port         = local.app_web_port
+  to_port           = local.app_web_port
+  cidr_ipv4         = var.app_allowed_cidr
+}
+
+resource "aws_vpc_security_group_ingress_rule" "app_health" {
+  security_group_id            = aws_security_group.server["app"].id
+  referenced_security_group_id = aws_security_group.server["monitoring"].id
+  description                  = "Ledger HTTP health checks from monitoring"
+  ip_protocol                  = "tcp"
+  from_port                    = local.app_web_port
+  to_port                      = local.app_web_port
+}
+
+resource "aws_vpc_security_group_ingress_rule" "node_exporter" {
+  for_each = toset(keys(local.servers))
+
+  security_group_id            = aws_security_group.server[each.key].id
+  referenced_security_group_id = aws_security_group.server["monitoring"].id
+  description                  = "Node Exporter scrapes from monitoring"
+  ip_protocol                  = "tcp"
+  from_port                    = 9100
+  to_port                      = 9100
+}

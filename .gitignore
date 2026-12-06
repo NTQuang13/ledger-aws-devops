@@ -4,3 +4,14 @@
 node_modules/
 /app/web/build/
 npm-debug.log*
+
+# Terraform
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+*.tfvars.json
+*.tfplan
+/terraform/tfplan
+crash.log
+crash.*.log

@@ -1,52 +1,64 @@
-# Chạy Ledger bằng Docker Compose
+# Triển khai hạ tầng Ledger bằng Terraform
 
-Ledger là ứng dụng quản lý giao dịch chạy với React, Express và MySQL. Docker Compose khởi động cả ba thành phần.
+Terraform tạo ba EC2 trên AWS cho App, Jenkins và Monitoring.
 
-## 1. Chuẩn bị
+## Cấu hình
 
-Bật Docker Desktop hoặc Docker Engine có Docker Compose. Mở terminal tại thư mục gốc của repo, nơi có [`compose.yaml`](compose.yaml). Kiểm tra Docker đã sẵn sàng:
-
-```sh
-docker info
-docker compose version
-```
-
-## 2. Cấu hình `.env`
-
-Nếu thư mục gốc chưa có `.env`, tạo file từ mẫu:
+Cài Terraform và đăng nhập AWS CLI. Từ thư mục gốc của repo, vào thư mục cấu hình.
 
 ```sh
-cp .env.example .env
+cd terraform
 ```
 
-Mở `.env` và đặt hai mật khẩu khác nhau cho `DB_PWD` và `MYSQL_ROOT_PASSWORD`. Giữ các giá trị còn lại trong [file mẫu](.env.example) nếu muốn chạy tại `127.0.0.1:8080`. Git bỏ qua file `.env`.
-
-## 3. Khởi động và kiểm tra
+Chỉ chạy lệnh sau nếu chưa có `terraform.tfvars`.
 
 ```sh
-docker compose up --build -d --wait
-docker compose ps
+cp terraform.tfvars.example terraform.tfvars
 ```
 
-Mở [http://127.0.0.1:8080](http://127.0.0.1:8080), vào **Transactions** và thử thêm một giao dịch. Compose tự tạo bảng `transactions` khi khởi tạo volume MySQL lần đầu.
-
-Để kiểm tra API kết nối được với MySQL, chạy lệnh sau. Kết quả mong đợi là `{"status":"ready"}`.
+Lấy IPv4 công khai của máy bạn.
 
 ```sh
-curl -fsS http://127.0.0.1:8080/api/readyz
+curl -4fsS https://checkip.amazonaws.com
 ```
 
-## 4. Dừng ứng dụng
+Trong `terraform.tfvars`, chọn `aws_region` và đặt `app_allowed_cidr` bằng IPv4 vừa lấy kèm `/32`.
+
+## Triển khai
+
+Chạy trong thư mục `terraform/`.
 
 ```sh
-docker compose down
+terraform init
+terraform validate
+terraform plan -out=tfplan
 ```
 
-Lệnh này giữ dữ liệu MySQL trong volume. Để chạy lại, dùng `docker compose up -d --wait`. Nếu vừa sửa mã nguồn hoặc cấu hình Nginx, thêm `--build`.
+Xem các thay đổi trong plan, sau đó triển khai và xem ID của ba EC2.
 
-## Xử lý lỗi thường gặp
+```sh
+terraform apply tfplan
+terraform output -json instance_ids
+```
 
-- **Docker báo không kết nối được daemon.** Bật Docker, kiểm tra lại bằng `docker info`, rồi chạy lại lệnh khởi động.
-- **Cổng `8080` đang được dùng.** Đổi `WEB_PORT` trong `.env`, chạy lại Compose và mở ứng dụng qua cổng mới.
-- **API hoặc MySQL chưa sẵn sàng.** Xem trạng thái bằng `docker compose ps -a` và xem log bằng `docker compose logs --tail=100 api db`. Nếu đã có volume MySQL, việc sửa mật khẩu trong `.env` không tự cập nhật mật khẩu của tài khoản trong database.
-- **Nginx trả `502` sau khi tạo lại riêng container API.** Khi `api` đã `healthy`, chạy `docker compose restart web` để Nginx phân giải lại địa chỉ API.
+## Kiểm tra EC2
+
+Trong AWS Console, chọn region khớp với `aws_region` trong `terraform.tfvars`.
+
+1. Vào **EC2 → Instances**, đối chiếu ba máy App, Jenkins và Monitoring với ID từ `terraform output -json instance_ids`. Cả ba phải ở trạng thái **Running** và vượt qua các **Status checks**. Nếu thấy **Initializing**, đợi vài phút rồi kiểm tra lại. [Kiểm tra trạng thái EC2](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/viewing_status.html)
+2. Trong danh sách EC2, chỉ App có **Public IPv4 address**. Cả ba máy đều có IP riêng. Chạy `terraform output -json private_ips` trong thư mục `terraform/` để đối chiếu.
+3. Chọn từng EC2, mở **Connect → Session Manager → Connect** và chạy `hostname`. Nếu cả ba phiên đều mở được và trả về tên máy, kết nối quản trị đã hoạt động. [Kết nối EC2 qua Session Manager](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/connect-with-systems-manager-session-manager.html)
+
+Trong phiên Session Manager trên Jenkins và Monitoring, chạy lệnh sau để kiểm tra đường ra Internet từ private subnet. Kết quả mong đợi là `Internet OK` trên cả hai máy.
+
+```sh
+curl -fsS --max-time 10 -o /dev/null https://github.com/ && echo "Internet OK"
+```
+
+## Xóa hạ tầng
+
+Giữ file `terraform.tfstate` để Terraform quản lý tài nguyên đã tạo. Khi cần xóa hạ tầng, chạy trong thư mục `terraform/`, xem danh sách tài nguyên sẽ bị xóa rồi xác nhận.
+
+```sh
+terraform destroy
+```
