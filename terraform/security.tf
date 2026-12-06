@@ -15,9 +15,29 @@ resource "aws_vpc_security_group_egress_rule" "outbound" {
   for_each = toset(keys(local.servers))
 
   security_group_id = aws_security_group.server[each.key].id
-  description       = "Outbound IPv4 for updates, registries, SSM and internal traffic"
+  description       = "Outbound IPv4 for updates, registries and internal traffic"
   ip_protocol       = "-1"
   cidr_ipv4         = "0.0.0.0/0"
+}
+
+resource "aws_vpc_security_group_ingress_rule" "app_ssh" {
+  security_group_id = aws_security_group.server["app"].id
+  description       = "SSH from the operator to App"
+  ip_protocol       = "tcp"
+  from_port         = 22
+  to_port           = 22
+  cidr_ipv4         = var.app_allowed_cidr
+}
+
+resource "aws_vpc_security_group_ingress_rule" "ssh" {
+  for_each = toset(["jenkins", "monitoring"])
+
+  security_group_id = aws_security_group.server[each.key].id
+  description       = "SSH from the operator"
+  ip_protocol       = "tcp"
+  from_port         = 22
+  to_port           = 22
+  cidr_ipv4         = var.app_allowed_cidr
 }
 
 resource "aws_vpc_security_group_ingress_rule" "app_web" {

@@ -1,5 +1,7 @@
 aws_region = "ap-southeast-1"
 
-# Replace this documentation address with your public IPv4 address.
+# Public IPv4 allowed to access SSH on all EC2 instances and the Ledger web port on App.
 app_allowed_cidr = "203.0.113.10/32"
 
+# Path to the public key used by the three EC2 instances.
+ssh_public_key_path = "~/.ssh/ledger-devops.pub"
