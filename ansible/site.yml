@@ -1,0 +1,39 @@
+---
+- name: Prepare the EC2 servers
+  hosts: all
+  become: true
+  gather_facts: false
+  pre_tasks:
+    - name: Wait for SSH
+      ansible.builtin.wait_for_connection:
+        timeout: 300
+
+    - name: Wait for Ubuntu initialization
+      ansible.builtin.command: cloud-init status --wait
+      changed_when: false
+
+  roles:
+    - common
+    - docker
+    - node_exporter
+
+- name: Configure Jenkins
+  hosts: jenkins
+  become: true
+  gather_facts: false
+  roles:
+    - jenkins
+
+- name: Deploy Ledger
+  hosts: app
+  become: true
+  gather_facts: false
+  roles:
+    - app
+
+- name: Deploy monitoring
+  hosts: monitoring
+  become: true
+  gather_facts: false
+  roles:
+    - monitoring

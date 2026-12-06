@@ -1,59 +1,58 @@
-# Triển khai hạ tầng Ledger trên AWS
+# Triển khai Ledger trên AWS EC2
 
-Terraform tạo một VPC với một public subnet cho ba EC2 Ubuntu 24.04 gồm App, Jenkins và Monitoring. Cả ba máy có IPv4 công khai và truy cập Internet qua Internet Gateway. Security Group chỉ cho phép SSH từ IPv4 khai báo trong `app_allowed_cidr`.
+Terraform tạo ba EC2 Ubuntu 24.04 trong cùng một public subnet. Hướng dẫn này dùng Ansible để triển khai ứng dụng Ledger trên EC2 App.
 
-Cấu hình hạ tầng nằm trong `terraform/`. Bước cài dịch vụ và triển khai ứng dụng thực hiện sau khi kiểm tra EC2.
+Bắt đầu ở thư mục gốc của repo. Chạy các lệnh Terraform trong `terraform/`.
 
 ## 1. Chuẩn bị
 
-Cài Terraform, AWS CLI, OpenSSH và `jq`. Cấu hình thông tin đăng nhập AWS rồi kiểm tra tài khoản đang dùng.
+Cài Git, Terraform, AWS CLI, Ansible, OpenSSH và `curl` trên máy của bạn. Cấu hình AWS CLI và kiểm tra tài khoản đang dùng.
 
 ```sh
 aws sts get-caller-identity
 ```
 
-Tạo cặp khóa SSH RSA 4096 bit nếu chưa có khóa riêng cho dự án.
+Nếu chưa có khóa riêng cho dự án, tạo cặp khóa RSA và nạp khóa riêng vào SSH agent.
 
 ```sh
 mkdir -p ~/.ssh
 ssh-keygen -t rsa -b 4096 -f ~/.ssh/ledger-devops
 ```
 
-Terraform đọc khóa công khai `~/.ssh/ledger-devops.pub`. Giữ khóa riêng `~/.ssh/ledger-devops` trên máy của bạn.
+```sh
+eval "$(ssh-agent -s)"
+ssh-add ~/.ssh/ledger-devops
+```
 
-Nếu tên `ledger-devops` đã được dùng cho một khóa khác, chọn tên mới trong lệnh `ssh-keygen` rồi cập nhật `ssh_public_key_path` và đường dẫn trong lệnh `ssh-add` bên dưới.
+Terraform dùng khóa công khai `~/.ssh/ledger-devops.pub`. Nếu dùng tên khóa khác, sửa `ssh_public_key_path` và đường dẫn khóa trong lệnh `ssh-add`.
 
-## 2. Cấu hình Terraform
+## 2. Tạo hạ tầng bằng Terraform
 
-Từ thư mục gốc, vào `terraform/`.
+Vào thư mục Terraform.
 
 ```sh
 cd terraform
 ```
 
-Nếu chưa có `terraform.tfvars`, tạo file từ mẫu.
+Nếu chưa có `terraform.tfvars`, tạo file từ mẫu. Sau đó lấy IPv4 công khai của máy bạn.
 
 ```sh
 cp terraform.tfvars.example terraform.tfvars
 ```
 
-Lấy IPv4 công khai của máy sẽ kết nối tới EC2.
-
 ```sh
 curl -4fsS https://checkip.amazonaws.com
 ```
 
-Sửa các giá trị trong `terraform.tfvars`.
+Sửa `terraform.tfvars`.
 
 | Biến | Giá trị |
 | --- | --- |
-| `aws_region` | Region triển khai, ví dụ `ap-southeast-1` |
-| `app_allowed_cidr` | IPv4 vừa lấy kèm `/32`. Địa chỉ này được phép SSH vào cả ba EC2 qua cổng 22 và truy cập web App qua cổng 8080 |
-| `ssh_public_key_path` | Đường dẫn khóa công khai, mặc định là `~/.ssh/ledger-devops.pub` |
+| `aws_region` | AWS Region muốn triển khai, mặc định `ap-southeast-1` |
+| `app_allowed_cidr` | IPv4 công khai của máy bạn kèm `/32`. Security Group dùng địa chỉ này cho SSH vào cả ba EC2 và truy cập App qua cổng 8080 |
+| `ssh_public_key_path` | Đường dẫn đến khóa công khai |
 
-## 3. Tạo hạ tầng
-
-Chạy từ thư mục `terraform/`.
+Tạo và xem plan trước khi áp dụng. Nếu plan yêu cầu thay thế EC2 hiện có, sao lưu dữ liệu cần giữ trên các máy đó trước khi chạy `apply`.
 
 ```sh
 terraform init
@@ -61,46 +60,72 @@ terraform validate
 terraform plan -out=tfplan
 ```
 
-Đọc plan trước khi áp dụng. Nếu Jenkins và Monitoring đã được tạo trong private subnet, Terraform sẽ tạo lại hai máy để chuyển subnet. Sao lưu dữ liệu trên các máy mà plan đánh dấu `must be replaced`.
-
 ```sh
 terraform apply tfplan
 ```
 
-## 4. Kiểm tra EC2
-
-Lấy ID và IP của các máy.
+Lấy ID, IP của ba EC2 và URL của App để dùng ở các bước sau.
 
 ```sh
 terraform output -json instance_ids
 terraform output -json public_ips
-terraform output -json private_ips
+terraform output -raw app_url
 ```
 
-Trong AWS Console, chọn đúng region rồi vào **EC2 → Instances**. Đối chiếu ID của App, Jenkins và Monitoring. Cả ba máy phải ở trạng thái **Running**, vượt qua các **Status checks**, có IPv4 công khai và cùng **Subnet ID**.
+Trong AWS Console, vào **EC2 → Instances** ở đúng Region. Đối chiếu ID từ Terraform và kiểm tra cả ba máy ở trạng thái **Running**, vượt qua **Status checks**, có IPv4 công khai và cùng **Subnet ID**.
 
-Từ máy của bạn, nạp khóa riêng vào SSH agent rồi kiểm tra cả ba kết nối. Nếu dùng tên khóa khác, thay đường dẫn trong lệnh `ssh-add`.
+## 3. Triển khai App bằng Ansible
+
+Quay về thư mục gốc của repo.
 
 ```sh
-PUBLIC_IPS=$(terraform output -json public_ips)
-APP_IP=$(printf '%s\n' "$PUBLIC_IPS" | jq -r '.app')
-JENKINS_IP=$(printf '%s\n' "$PUBLIC_IPS" | jq -r '.jenkins')
-MONITORING_IP=$(printf '%s\n' "$PUBLIC_IPS" | jq -r '.monitoring')
-
-eval "$(ssh-agent -s)"
-ssh-add ~/.ssh/ledger-devops
-
-ssh "ubuntu@$APP_IP" hostname
-ssh "ubuntu@$JENKINS_IP" hostname
-ssh "ubuntu@$MONITORING_IP" hostname
+cd ..
 ```
 
-Mỗi lệnh phải trả về hostname của máy tương ứng. Nếu SSH bị timeout, kiểm tra lại IP công khai hiện tại và cập nhật `app_allowed_cidr` nếu IP đã đổi.
+Nếu chưa có inventory, tạo `hosts.ini` từ [file mẫu](ansible/inventory/hosts.ini.example).
+
+```sh
+cp ansible/inventory/hosts.ini.example ansible/inventory/hosts.ini
+```
+
+Cập nhật `hosts.ini` cho máy `app-ec2` trong nhóm `[app]`.
+
+| Trường | Giá trị |
+| --- | --- |
+| `ansible_host` | IPv4 công khai của `app` trong `public_ips`, dùng để SSH từ máy bạn |
+| `ansible_user` | `ubuntu` |
+
+Kiểm tra SSH bằng lệnh `ping` của Ansible. Lần đầu kết nối, SSH có thể yêu cầu xác nhận host key. Nếu kết nối báo timeout, kiểm tra IP trong inventory và IPv4 đã điền vào `app_allowed_cidr`.
+
+```sh
+ansible app -i ansible/inventory/hosts.ini -m ping
+```
+
+Playbook triển khai phiên bản ứng dụng tại commit `HEAD` của repo trên máy bạn. Commit phần mã nguồn muốn triển khai trước khi chạy. Nếu App EC2 đang có một bộ Docker Compose cũ chiếm cổng 8080, dừng bộ đó trước và giữ lại volume MySQL nếu cần dữ liệu.
+
+```sh
+ansible-playbook -i ansible/inventory/hosts.ini --limit app ansible/site.yml
+```
+
+Trong `PLAY RECAP`, máy `app-ec2` phải báo `failed=0` và `unreachable=0`. Chạy lại cùng lệnh khi có commit mới cần triển khai.
+
+## 4. Kiểm tra App
+
+Thay URL mẫu bằng giá trị `app_url` lấy ở bước 2.
+
+```sh
+APP_URL=http://APP_PUBLIC_IP:8080
+curl -fsS --max-time 10 "$APP_URL/api/readyz"
+printf '\nMở Ledger tại %s\n' "$APP_URL"
+```
+
+Endpoint phải trả HTTP 200. Mở URL được in ra, thử tạo một giao dịch và tải lại trang để kiểm tra dữ liệu đã được lưu.
 
 ## 5. Xóa hạ tầng
 
-Giữ file `terraform.tfstate` để Terraform theo dõi tài nguyên đã tạo. Khi dùng xong, chạy từ thư mục `terraform/` và xem danh sách tài nguyên trước khi xác nhận xóa.
+Sao lưu dữ liệu cần giữ trước khi xóa hạ tầng. Giữ Terraform state để Terraform theo dõi tài nguyên đã tạo, rồi xem danh sách tài nguyên trước khi xác nhận.
 
 ```sh
+cd terraform
 terraform destroy
 ```

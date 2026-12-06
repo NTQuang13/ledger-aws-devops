@@ -1,0 +1,14 @@
+# Replace the example public/private IPv4 addresses with Terraform outputs.
+[app]
+app-ec2 ansible_host=192.0.2.11 private_ip=10.20.1.11
+
+[jenkins]
+jenkins-ec2 ansible_host=192.0.2.12 private_ip=10.20.1.12
+
+[monitoring]
+monitoring-ec2 ansible_host=192.0.2.13 private_ip=10.20.1.13
+
+[all:vars]
+ansible_user=ubuntu
+ansible_python_interpreter=/usr/bin/python3
+ledger_web_port=8080

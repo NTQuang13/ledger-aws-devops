@@ -5,6 +5,9 @@ node_modules/
 /app/web/build/
 npm-debug.log*
 
+# Ansible
+/ansible/inventory/hosts.ini
+
 # Terraform
 .terraform/
 *.tfstate

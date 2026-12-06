@@ -1,0 +1,46 @@
+---
+- name: Copy the monitoring stack and its configuration
+  ansible.builtin.copy:
+    src: stack/
+    dest: "{{ monitoring_root }}/"
+    mode: "0644"
+    directory_mode: "0755"
+  notify: Restart monitoring services
+
+- name: Configure Prometheus targets from the inventory
+  ansible.builtin.template:
+    src: prometheus.yml.j2
+    dest: "{{ monitoring_root }}/prometheus/prometheus.yml"
+    mode: "0644"
+  notify: Restart monitoring services
+
+- name: Create the Grafana password on first deploy
+  ansible.builtin.copy:
+    dest: "{{ monitoring_root }}/.env"
+    content: |
+      GRAFANA_ADMIN_PASSWORD={{ lookup('ansible.builtin.password', '/dev/null', length=32, chars=['ascii_letters', 'digits']) }}
+    force: false
+    mode: "0600"
+  no_log: true
+
+- name: Start the monitoring stack
+  ansible.builtin.command: docker compose up -d
+  args:
+    chdir: "{{ monitoring_root }}"
+  register: monitoring_compose
+  changed_when: monitoring_compose.stderr is search(' (Created|Recreated|Started|Removed)')
+
+- name: Apply monitoring configuration changes
+  ansible.builtin.meta: flush_handlers
+
+- name: Check Prometheus and Grafana
+  ansible.builtin.uri:
+    url: "{{ item }}"
+  register: monitoring_http
+  until: monitoring_http.status == 200
+  retries: 20
+  delay: 3
+  loop:
+    - http://127.0.0.1:9090/-/ready
+    - http://127.0.0.1:3000/api/health
+  when: not ansible_check_mode

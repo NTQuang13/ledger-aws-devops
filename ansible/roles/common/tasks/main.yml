@@ -1,0 +1,24 @@
+---
+- name: Install common Ubuntu packages
+  ansible.builtin.apt:
+    name:
+      - ca-certificates
+      - curl
+      - git
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+    lock_timeout: 180
+
+- name: Configure SSH to require a key for remote login
+  ansible.builtin.copy:
+    dest: /etc/ssh/sshd_config.d/00-ledger.conf
+    content: |
+      PubkeyAuthentication yes
+      PasswordAuthentication no
+      KbdInteractiveAuthentication no
+      PermitRootLogin no
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Reload SSH

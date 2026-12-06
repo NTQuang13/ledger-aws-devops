@@ -1,0 +1,94 @@
+---
+- name: Resolve the application commit
+  ansible.builtin.command:
+    argv: [git, rev-parse, --verify, --end-of-options, "{{ app_source_ref }}^{commit}"]
+    chdir: "{{ app_source_dir }}"
+  delegate_to: localhost
+  become: false
+  check_mode: false
+  changed_when: false
+  register: app_revision
+
+- name: Create the application release directory
+  ansible.builtin.file:
+    path: "{{ app_release_dir }}"
+    state: directory
+    mode: "0755"
+
+- name: Create the application environment on first deploy
+  ansible.builtin.copy:
+    dest: "{{ app_root }}/.env"
+    content: |
+      DB_DATABASE=ledger_demo
+      DB_USER=ledger_app
+      DB_PWD={{ lookup('ansible.builtin.password', '/dev/null', length=32, chars=['ascii_letters', 'digits']) }}
+      MYSQL_ROOT_PASSWORD={{ lookup('ansible.builtin.password', '/dev/null', length=32, chars=['ascii_letters', 'digits']) }}
+      WEB_BIND_ADDRESS=0.0.0.0
+      WEB_PORT={{ ledger_web_port }}
+    force: false
+    mode: "0600"
+  no_log: true
+
+- name: Check whether the commit is already on EC2
+  ansible.builtin.stat:
+    path: "{{ app_release_dir }}/.unpacked"
+  register: app_release
+
+- name: Upload the committed Compose file and application source
+  when: not ansible_check_mode and not app_release.stat.exists
+  block:
+    - name: Create a temporary archive on the controller
+      ansible.builtin.tempfile:
+        suffix: .tar.gz
+      delegate_to: localhost
+      become: false
+      register: app_archive
+
+    - name: Archive the application with Git
+      ansible.builtin.command:
+        argv: [git, archive, "--output={{ app_archive.path }}", "{{ app_revision.stdout }}", compose.yaml, app]
+        chdir: "{{ app_source_dir }}"
+      delegate_to: localhost
+      become: false
+      changed_when: false
+
+    - name: Extract the source on EC2
+      ansible.builtin.unarchive:
+        src: "{{ app_archive.path }}"
+        dest: "{{ app_release_dir }}"
+
+    - name: Mark the release as ready
+      ansible.builtin.copy:
+        dest: "{{ app_release_dir }}/.unpacked"
+        content: ""
+        mode: "0644"
+
+  always:
+    - name: Remove the controller's temporary archive
+      ansible.builtin.file:
+        path: "{{ app_archive.path }}"
+        state: absent
+      delegate_to: localhost
+      become: false
+      when: app_archive.path is defined
+
+- name: Build and run Ledger with Docker Compose
+  ansible.builtin.command:
+    cmd: >-
+      docker compose -p ledger-app --env-file {{ (app_root ~ '/.env') | quote }}
+      up -d --build --wait --wait-timeout 180
+    chdir: "{{ app_release_dir }}"
+  environment:
+    WEB_BIND_ADDRESS: "0.0.0.0"
+    WEB_PORT: "{{ ledger_web_port }}"
+  register: app_compose
+  changed_when: app_compose.stderr is search(' (Created|Recreated|Started|Removed)')
+
+- name: Check Ledger readiness through Nginx
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ ledger_web_port }}/api/readyz"
+  register: app_ready
+  until: app_ready.status == 200
+  retries: 10
+  delay: 3
+  when: not ansible_check_mode

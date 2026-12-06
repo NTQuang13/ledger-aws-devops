@@ -1,0 +1,56 @@
+---
+- name: Install Java for Jenkins
+  ansible.builtin.apt:
+    name: [fontconfig, openjdk-21-jre]
+    lock_timeout: 180
+
+- name: Download the Jenkins LTS signing key
+  ansible.builtin.get_url:
+    url: https://pkg.jenkins.io/debian-stable/jenkins.io-2026.key
+    dest: /etc/apt/keyrings/jenkins.asc
+    mode: "0644"
+
+- name: Configure the Jenkins LTS repository
+  ansible.builtin.copy:
+    dest: /etc/apt/sources.list.d/jenkins.list
+    content: |
+      deb [signed-by=/etc/apt/keyrings/jenkins.asc] https://pkg.jenkins.io/debian-stable binary/
+    mode: "0644"
+
+- name: Create the Jenkins systemd override directory
+  ansible.builtin.file:
+    path: /etc/systemd/system/jenkins.service.d
+    state: directory
+    mode: "0755"
+
+- name: Configure local HTTP access and Docker access for Jenkins
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/jenkins.service.d/listen.conf
+    content: |
+      [Service]
+      Environment="JENKINS_LISTEN_ADDRESS=127.0.0.1"
+      SupplementaryGroups=docker
+    mode: "0644"
+  register: jenkins_config
+
+- name: Install Jenkins LTS
+  ansible.builtin.apt:
+    name: jenkins
+    update_cache: true
+    lock_timeout: 180
+
+- name: Enable Jenkins and apply its configuration
+  ansible.builtin.systemd_service:
+    name: jenkins
+    daemon_reload: "{{ jenkins_config.changed }}"
+    state: "{{ 'restarted' if jenkins_config.changed else 'started' }}"
+    enabled: true
+
+- name: Check the Jenkins login page
+  ansible.builtin.uri:
+    url: http://127.0.0.1:8080/login
+  register: jenkins_http
+  until: jenkins_http.status == 200
+  retries: 30
+  delay: 5
+  when: not ansible_check_mode

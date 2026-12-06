@@ -1,0 +1,31 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+rule_files:
+  - alerts.yml
+
+scrape_configs:
+  - job_name: node
+    static_configs:
+{% for host in groups['all'] %}
+      - targets: ["{{ hostvars[host].private_ip }}:9100"]
+        labels:
+          instance: "{{ host }}"
+{% endfor %}
+
+  - job_name: ledger-http
+    metrics_path: /probe
+    params:
+      module: [http_2xx]
+    static_configs:
+{% for host in groups['app'] %}
+      - targets: ["http://{{ hostvars[host].private_ip }}:{{ hostvars[host].ledger_web_port }}/api/readyz"]
+        labels:
+          instance: "{{ host }}"
+{% endfor %}
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: __param_target
+      - target_label: __address__
+        replacement: blackbox:9115
