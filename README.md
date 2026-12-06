@@ -1,6 +1,6 @@
 # Triển khai Ledger trên AWS EC2
 
-Terraform tạo ba EC2 Ubuntu 24.04 trong cùng một public subnet. Hướng dẫn này dùng Ansible để triển khai ứng dụng Ledger trên EC2 App.
+Terraform tạo ba EC2 Ubuntu 24.04 trong cùng một public subnet. Playbook Ansible cấu hình cả ba máy và triển khai Ledger trên EC2 App.
 
 Bắt đầu ở thư mục gốc của repo. Chạy các lệnh Terraform trong `terraform/`.
 
@@ -69,12 +69,13 @@ Lấy ID, IP của ba EC2 và URL của App để dùng ở các bước sau.
 ```sh
 terraform output -json instance_ids
 terraform output -json public_ips
+terraform output -json private_ips
 terraform output -raw app_url
 ```
 
 Trong AWS Console, vào **EC2 → Instances** ở đúng Region. Đối chiếu ID từ Terraform và kiểm tra cả ba máy ở trạng thái **Running**, vượt qua **Status checks**, có IPv4 công khai và cùng **Subnet ID**.
 
-## 3. Triển khai App bằng Ansible
+## 3. Chạy Ansible trên ba EC2
 
 Quay về thư mục gốc của repo.
 
@@ -88,26 +89,32 @@ Nếu chưa có inventory, tạo `hosts.ini` từ [file mẫu](ansible/inventory
 cp ansible/inventory/hosts.ini.example ansible/inventory/hosts.ini
 ```
 
-Cập nhật `hosts.ini` cho máy `app-ec2` trong nhóm `[app]`.
+Cập nhật `hosts.ini` cho cả ba EC2 từ kết quả Terraform ở bước 2.
 
 | Trường | Giá trị |
 | --- | --- |
-| `ansible_host` | IPv4 công khai của `app` trong `public_ips`, dùng để SSH từ máy bạn |
+| `ansible_host` | IPv4 công khai tương ứng với từng máy trong `public_ips`, dùng để SSH từ máy bạn |
+| `private_ip` | IPv4 riêng tương ứng với từng máy trong `private_ips`, dùng để Prometheus kết nối trong VPC |
 | `ansible_user` | `ubuntu` |
 
-Kiểm tra SSH bằng lệnh `ping` của Ansible. Lần đầu kết nối, SSH có thể yêu cầu xác nhận host key. Nếu kết nối báo timeout, kiểm tra IP trong inventory và IPv4 đã điền vào `app_allowed_cidr`.
+Kiểm tra SSH cả ba EC2 bằng lệnh `ping` của Ansible. Tùy chọn `accept-new` tự lưu host key vào `known_hosts` ở lần kết nối đầu tiên. Hãy đối chiếu IP trong inventory với Terraform trước khi chạy.
 
 ```sh
-ansible app -i ansible/inventory/hosts.ini -m ping
+ansible all -i ansible/inventory/hosts.ini -m ping \
+  --ssh-common-args='-o StrictHostKeyChecking=accept-new'
 ```
 
-Playbook triển khai phiên bản ứng dụng tại commit `HEAD` của repo trên máy bạn. Commit phần mã nguồn muốn triển khai trước khi chạy. Nếu App EC2 đang có một bộ Docker Compose cũ chiếm cổng 8080, dừng bộ đó trước và giữ lại volume MySQL nếu cần dữ liệu.
+Nếu host key đã lưu thay đổi, SSH sẽ từ chối kết nối. Kiểm tra EC2 và đối chiếu fingerprint mới trước khi cập nhật `known_hosts`. Nếu kết nối báo timeout, kiểm tra IP trong inventory và IPv4 đã điền vào `app_allowed_cidr`.
+
+Playbook cài Docker và Node Exporter trên cả ba EC2, triển khai Ledger trên App, cài Jenkins LTS trên máy Jenkins và khởi động stack trên máy Monitoring.
+
+Ledger được triển khai từ commit `HEAD` của repo trên máy bạn. Commit phần mã nguồn muốn triển khai trước khi chạy. Nếu App EC2 đang có một bộ Docker Compose cũ chiếm cổng 8080, dừng bộ đó trước và giữ lại volume MySQL nếu cần dữ liệu.
 
 ```sh
-ansible-playbook -i ansible/inventory/hosts.ini --limit app ansible/site.yml
+ansible-playbook -i ansible/inventory/hosts.ini ansible/site.yml
 ```
 
-Trong `PLAY RECAP`, máy `app-ec2` phải báo `failed=0` và `unreachable=0`. Chạy lại cùng lệnh khi có commit mới cần triển khai.
+Trong `PLAY RECAP`, cả ba máy phải báo `failed=0` và `unreachable=0`.
 
 ## 4. Kiểm tra App
 
