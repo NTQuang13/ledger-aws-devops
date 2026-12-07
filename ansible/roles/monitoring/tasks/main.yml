@@ -1,17 +1,87 @@
 ---
+- name: Load local email settings when present
+  ansible.builtin.include_vars:
+    file: "{{ item }}"
+  with_fileglob:
+    - "{{ playbook_dir }}/../monitoring/email.yml"
+  no_log: true
+
+- name: Check email settings before enabling notifications
+  ansible.builtin.assert:
+    that:
+      - monitoring_smtp_smarthost | length > 0
+      - monitoring_smtp_from | length > 0
+      - monitoring_smtp_username | length > 0
+      - monitoring_smtp_password | length > 0
+      - monitoring_smtp_password != 'REPLACE_WITH_SMTP_APP_PASSWORD'
+      - monitoring_email_to | length > 0
+    fail_msg: Fill in monitoring/email.yml with valid SMTP settings.
+  when: monitoring_email_enabled | bool
+  no_log: true
+
 - name: Copy the monitoring stack and its configuration
   ansible.builtin.copy:
-    src: stack/
+    src: "{{ playbook_dir }}/../monitoring/{{ item }}"
     dest: "{{ monitoring_root }}/"
+    mode: "0644"
+    directory_mode: "0755"
+  loop: [compose.yaml, blackbox, grafana]
+  notify: Restart monitoring services
+
+- name: Copy the alert rules
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/../monitoring/prometheus/alerts.yml"
+    dest: "{{ monitoring_root }}/prometheus/"
     mode: "0644"
     directory_mode: "0755"
   notify: Restart monitoring services
 
 - name: Configure Prometheus targets from the inventory
   ansible.builtin.template:
-    src: prometheus.yml.j2
+    src: "{{ playbook_dir }}/../monitoring/prometheus/prometheus.yml.j2"
     dest: "{{ monitoring_root }}/prometheus/prometheus.yml"
     mode: "0644"
+  notify: Restart monitoring services
+
+- name: Create the Alertmanager configuration directory
+  ansible.builtin.file:
+    path: "{{ monitoring_root }}/alertmanager"
+    state: directory
+    mode: "0755"
+
+- name: Configure Alertmanager and protect SMTP credentials
+  ansible.builtin.template:
+    src: "{{ playbook_dir }}/../monitoring/alertmanager/alertmanager.yml.j2"
+    dest: "{{ monitoring_root }}/alertmanager/alertmanager.yml"
+    owner: "65534"
+    group: "65534"
+    mode: "0600"
+  no_log: true
+  notify: Restart monitoring services
+
+- name: Download Node Exporter Full dashboard 1860 revision 37
+  ansible.builtin.get_url:
+    url: https://grafana.com/api/dashboards/1860/revisions/37/download
+    dest: "{{ monitoring_root }}/node-exporter-full.source.json"
+    mode: "0644"
+    timeout: 60
+
+- name: Read the downloaded dashboard
+  ansible.builtin.slurp:
+    src: "{{ monitoring_root }}/node-exporter-full.source.json"
+  register: node_dashboard
+  when: not ansible_check_mode
+
+- name: Connect dashboard 1860 to the provisioned Prometheus datasource
+  ansible.builtin.copy:
+    content: >-
+      {{ node_dashboard.content | b64decode
+         | replace('${DS_PROMETHEUS}', 'ledger-prometheus')
+         | replace('${datasource}', 'ledger-prometheus')
+         | replace('"uid": "000000001"', '"uid": "ledger-prometheus"') }}
+    dest: "{{ monitoring_root }}/grafana/dashboards/node-exporter-full.json"
+    mode: "0644"
+  when: not ansible_check_mode
   notify: Restart monitoring services
 
 - name: Create the Grafana password on first deploy
@@ -33,7 +103,7 @@
 - name: Apply monitoring configuration changes
   ansible.builtin.meta: flush_handlers
 
-- name: Check Prometheus and Grafana
+- name: Check Prometheus, Grafana and Alertmanager
   ansible.builtin.uri:
     url: "{{ item }}"
   register: monitoring_http
@@ -43,4 +113,5 @@
   loop:
     - http://127.0.0.1:9090/-/ready
     - http://127.0.0.1:3000/api/health
+    - http://127.0.0.1:9093/-/ready
   when: not ansible_check_mode

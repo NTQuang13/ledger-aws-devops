@@ -252,7 +252,127 @@ Nếu delivery trả `2xx` nhưng chưa có build, kiểm tra job đã bật **G
 
 Sau khi kiểm tra đạt, mỗi lần phát hành hãy commit mã nguồn và push lên `main`. Jenkins sẽ build, test, push image và deploy. Playbook Ansible dùng để cài đặt và cấu hình server. Chạy lại toàn bộ playbook sẽ đồng thời triển khai Ledger từ commit `HEAD` trên máy bạn theo bước 3, vì vậy cần chọn đúng commit khi chạy lại.
 
-## 6. Xóa hạ tầng
+## 6. Monitoring và cảnh báo Email
+
+Cấu hình nằm trong `monitoring/`. Ansible chạy cAdvisor trên EC2 App, còn Prometheus, Grafana, Blackbox Exporter và Alertmanager chạy trên EC2 Monitoring. Node Exporter thu thập CPU/RAM/disk trên cả ba máy.
+
+| Đường dẫn | Chức năng |
+| --- | --- |
+| `monitoring/compose.yaml` | Stack trên EC2 Monitoring |
+| `monitoring/cadvisor/compose.yaml` | Metrics container trên EC2 App |
+| `monitoring/prometheus/` | Scrape targets theo inventory và alert rules |
+| `monitoring/grafana/` | Datasource Prometheus và dashboard Ledger |
+| `monitoring/alertmanager/` | Template cấu hình nhận alert và gửi Email |
+| `monitoring/email.yml.example` | Mẫu cấu hình SMTP |
+
+### Triển khai
+
+Nếu đã chạy Terraform và Ansible trước đó, áp dụng Security Group mới để EC2 Monitoring truy cập cAdvisor qua IP riêng, cổng `8082`. Chỉ Security Group Monitoring được phép vào cổng này.
+
+```sh
+cd terraform
+terraform plan -out=tfplan
+terraform apply tfplan
+cd ..
+```
+
+Commit và push thay đổi API, web và monitoring lên `main`. Chờ Jenkins build và deploy thành công để App có endpoint `http://APP_PUBLIC_IP:8080/metrics`. Nginx chuyển tiếp `/metrics` tới Express; `/api/readyz` vẫn dùng để kiểm tra database. API thu thập số request theo method/route/status code và histogram latency bằng [prom-client](https://github.com/prometheus/client_js). Health check và scrape `/metrics` không được tính vào lưu lượng ứng dụng.
+
+Để gửi Email, tạo file cấu hình SMTP trên máy bạn, sửa các giá trị thật và giới hạn quyền đọc.
+
+```sh
+cp monitoring/email.yml.example monitoring/email.yml
+chmod 600 monitoring/email.yml
+```
+
+| Biến trong `monitoring/email.yml` | Giá trị |
+| --- | --- |
+| `monitoring_email_enabled` | `true` để bật gửi Email |
+| `monitoring_smtp_smarthost` | SMTP host và port STARTTLS, ví dụ `smtp.gmail.com:587` |
+| `monitoring_smtp_from` | Địa chỉ gửi |
+| `monitoring_smtp_username` | Tài khoản SMTP |
+| `monitoring_smtp_password` | Mật khẩu SMTP hoặc App Password |
+| `monitoring_email_to` | Địa chỉ nhận |
+
+Nếu dùng Gmail, bật xác minh hai bước và tạo [App Password](https://support.google.com/accounts/answer/185833) nếu tài khoản hỗ trợ. Điền App Password vào `monitoring_smtp_password`. File `monitoring/email.yml` đã được `.gitignore` loại trừ; không đưa mật khẩu thật vào file mẫu. Có thể mã hóa file thật bằng `ansible-vault encrypt monitoring/email.yml`, sau đó thêm `--ask-vault-pass` vào lệnh playbook.
+
+Chạy ở thư mục gốc, sau khi đã cài Docker và Node Exporter theo bước 3. Lệnh sau chỉ cập nhật cAdvisor và stack monitoring, giữ nguyên phiên bản App đang chạy từ Jenkins.
+
+```sh
+ansible-playbook -i ansible/inventory/hosts.ini ansible/site.yml --tags monitoring
+```
+
+Ansible tự nạp `monitoring/email.yml` nếu file tồn tại. Khi chưa có file hoặc đặt `monitoring_email_enabled: false`, alert vẫn hoạt động và xuất hiện trong giao diện nhưng chưa gửi Email. Cấu hình SMTP trên EC2 được bảo vệ bằng quyền `0600`; Ansible ẩn nội dung secret khỏi log. Alertmanager dùng SMTP có TLS; xem [cấu hình Email của Alertmanager](https://prometheus.io/docs/alerting/latest/configuration/#email_config).
+
+### Truy cập và kiểm tra
+
+Thay IP bằng public IP của EC2 Monitoring từ Terraform. Lệnh tunnel giữ terminal chạy; mở trình duyệt ở terminal khác hoặc cửa sổ khác.
+
+```sh
+MONITORING_PUBLIC_IP=MONITORING_PUBLIC_IP_HERE
+ssh -i ~/.ssh/ledger-devops "ubuntu@$MONITORING_PUBLIC_IP" \
+  'sudo sed -n "s/^GRAFANA_ADMIN_PASSWORD=//p" /opt/ledger-monitoring/.env'
+
+ssh -i ~/.ssh/ledger-devops -N \
+  -L 3000:127.0.0.1:3000 \
+  -L 9090:127.0.0.1:9090 \
+  -L 9093:127.0.0.1:9093 "ubuntu@$MONITORING_PUBLIC_IP"
+```
+
+- Grafana: `http://localhost:3000`, username `admin`, mật khẩu vừa lấy. Datasource **Prometheus** được tự tạo với URL nội bộ `http://prometheus:9090`.
+- Prometheus: `http://localhost:9090/targets`. Các job `node` (ba EC2), `ledger-api`, `cadvisor`, `ledger-http` và `prometheus` phải **UP**. Mục **Alerts** hiển thị năm rule.
+- Alertmanager: `http://localhost:9093`. Xem các cảnh báo đang firing và silence khi cần.
+
+Trong Grafana, mở **Dashboards**:
+
+1. **Node Exporter Full**, dashboard ID [1860](https://grafana.com/grafana/dashboards/1860-node-exporter-full/): Ansible tự tải revision 37 và gắn datasource Prometheus. Chọn job `node` và từng EC2 để xem CPU/RAM/disk. Dashboard dùng collector mặc định; một số panel systemd/process có thể không có dữ liệu.
+2. **Ledger App**: request/giây theo route, tỷ lệ HTTP `5xx`, p95 latency, mã HTTP, CPU và RAM theo container.
+3. **Ledger EC2**: dashboard tổng quan CPU/RAM/disk và readiness đã có trước đó.
+
+Tạo lưu lượng bằng thao tác trên web hoặc chạy lệnh sau trong terminal khác. Điền public IP thật của App.
+
+```sh
+APP_URL=http://APP_PUBLIC_IP:8080
+for i in $(seq 1 30); do
+  curl -fsS "$APP_URL/api/transaction" >/dev/null
+  sleep 1
+done
+curl -fsS "$APP_URL/metrics" | grep '^ledger_http_requests_total'
+```
+
+Chờ ít nhất hai lần scrape (khoảng 30 giây); dashboard dùng cửa sổ 5 phút. Request rate/error rate chỉ xuất hiện sau khi có request thực. p95 trống khi không có lưu lượng là bình thường. Nếu `ledger-api` báo lỗi parse hoặc `/metrics` trả HTML, kiểm tra Jenkins đã deploy cả API lẫn web của commit mới.
+
+### Alert và kiểm tra Email
+
+| Alert | Điều kiện |
+| --- | --- |
+| `HighHostCPU` | CPU > 80% liên tục 5 phút, tính theo cửa sổ 5 phút |
+| `LedgerNotReady` | Readiness lỗi hoặc probe không scrape được liên tục 2 phút |
+| `MetricsTargetDown` | Node Exporter, API metrics hoặc cAdvisor không scrape được 2 phút |
+| `LedgerHighErrorRate` | HTTP `5xx` > 5% trong cửa sổ 5 phút, kéo dài 5 phút |
+| `LedgerHighLatency` | p95 > 1 giây trong cửa sổ 5 phút, kéo dài 5 phút |
+
+Hai alert ứng dụng yêu cầu ít nhất 20 request trong 5 phút để tránh cảnh báo từ một vài request đơn lẻ. Alertmanager gom alert trong 30 giây trước lần gửi đầu, nhắc lại sau 4 giờ và gửi Email khi đã phục hồi.
+
+Để kiểm tra tuyến gửi Email mà không dừng App, chạy lệnh sau trên máy bạn khi tunnel còn mở. Đây là alert thử được gửi trực tiếp vào Alertmanager, tự hết hạn sau 2 phút; nó không kiểm tra điều kiện CPU/latency của Prometheus.
+
+```sh
+jq -n --arg end "$(date -u -d '+2 minutes' +%Y-%m-%dT%H:%M:%SZ)" \
+  '[{labels:{alertname:"EmailSmokeTest",instance:"manual-test",severity:"warning"},annotations:{summary:"Ledger monitoring email test"},endsAt:$end}]' |
+  curl -fsS -H 'Content-Type: application/json' --data-binary @- \
+    http://localhost:9093/api/v2/alerts
+```
+
+Kiểm tra alert xuất hiện trong Alertmanager và Email đến sau khoảng 30 giây, kể cả thư mục Spam. Nếu chưa nhận, xác nhận đã bật Email và chạy lại playbook sau khi sửa SMTP, rồi xem log trên EC2 Monitoring.
+
+```sh
+ssh -i ~/.ssh/ledger-devops "ubuntu@$MONITORING_PUBLIC_IP" \
+  'cd /opt/ledger-monitoring && sudo docker compose logs --tail=100 alertmanager'
+```
+
+Lỗi xác thực thường do tài khoản/App Password; timeout thường liên quan DNS, kết nối SMTP hoặc port. Stack dùng port `587` để tránh phụ thuộc SMTP port `25` trên EC2.
+
+## 7. Xóa hạ tầng
 
 Sao lưu dữ liệu cần giữ trước khi xóa hạ tầng. Giữ Terraform state để Terraform theo dõi tài nguyên đã tạo, rồi xem danh sách tài nguyên trước khi xác nhận.
 

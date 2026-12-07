@@ -20,6 +20,20 @@ services:
       - ./blackbox:/config:ro
     restart: unless-stopped
 
+  alertmanager:
+    image: prom/alertmanager:v0.35.1
+    user: "65534:65534"
+    command:
+      - --config.file=/etc/alertmanager/alertmanager.yml
+      - --storage.path=/alertmanager
+      - --cluster.listen-address=
+    ports:
+      - "127.0.0.1:9093:9093"
+    volumes:
+      - ./alertmanager:/etc/alertmanager:ro
+      - alertmanager_data:/alertmanager
+    restart: unless-stopped
+
   grafana:
     image: grafana/grafana:13.3.2
     environment:
@@ -35,3 +49,4 @@ services:
 volumes:
   prometheus_data:
   grafana_data:
+  alertmanager_data:

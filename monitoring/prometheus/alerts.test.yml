@@ -1,0 +1,77 @@
+rule_files:
+  - alerts.yml
+evaluation_interval: 1m
+tests:
+  - name: CPU above 80 percent fires after five minutes
+    interval: 1m
+    input_series:
+      - series: 'node_cpu_seconds_total{job="node",instance="app-ec2",mode="idle",cpu="0"}'
+        values: '0+6x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: HighHostCPU
+        exp_alerts:
+          - exp_labels: {instance: app-ec2, severity: warning}
+            exp_annotations:
+              summary: CPU usage on app-ec2 is above 80%
+
+  - name: Missing targets and failed readiness fire
+    interval: 1m
+    input_series:
+      - series: 'up{job="cadvisor",instance="app-ec2"}'
+        values: '0x10'
+      - series: 'probe_success{job="ledger-http",instance="app-ec2"}'
+        values: '0x10'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: MetricsTargetDown
+        exp_alerts:
+          - exp_labels: {job: cadvisor, instance: app-ec2, severity: warning}
+            exp_annotations:
+              summary: Metrics target cadvisor on app-ec2 is down
+      - eval_time: 5m
+        alertname: LedgerNotReady
+        exp_alerts:
+          - exp_labels: {job: ledger-http, instance: app-ec2, severity: critical}
+            exp_annotations:
+              summary: Ledger readiness check failed for app-ec2
+
+  - name: Sustained errors and slow responses fire with enough traffic
+    interval: 1m
+    input_series:
+      - series: 'ledger_http_requests_total{job="ledger-api",instance="app-ec2",status_code="500"}'
+        values: '0+1x20'
+      - series: 'ledger_http_requests_total{job="ledger-api",instance="app-ec2",status_code="200"}'
+        values: '0+9x20'
+      - series: 'ledger_http_request_duration_seconds_bucket{job="ledger-api",instance="app-ec2",le="1"}'
+        values: '0+9x20'
+      - series: 'ledger_http_request_duration_seconds_bucket{job="ledger-api",instance="app-ec2",le="2.5"}'
+        values: '0+10x20'
+      - series: 'ledger_http_request_duration_seconds_bucket{job="ledger-api",instance="app-ec2",le="+Inf"}'
+        values: '0+10x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: LedgerHighErrorRate
+        exp_alerts:
+          - exp_labels: {instance: app-ec2, severity: warning}
+            exp_annotations:
+              summary: Ledger on app-ec2 has over 5% HTTP 5xx errors
+      - eval_time: 15m
+        alertname: LedgerHighLatency
+        exp_alerts:
+          - exp_labels: {instance: app-ec2, severity: warning}
+            exp_annotations:
+              summary: Ledger p95 latency on app-ec2 is above 1 second
+
+  - name: Idle or very low traffic does not trigger application alerts
+    interval: 1m
+    input_series:
+      - series: 'ledger_http_requests_total{job="ledger-api",instance="app-ec2",status_code="500"}'
+        values: '0+1x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: LedgerHighErrorRate
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: LedgerHighLatency
+        exp_alerts: []

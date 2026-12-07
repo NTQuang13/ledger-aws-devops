@@ -8,6 +8,9 @@ npm-debug.log*
 # Ansible
 /ansible/inventory/hosts.ini
 
+# Local SMTP credentials
+/monitoring/email.yml
+
 # Terraform
 .terraform/
 *.tfstate

@@ -5,11 +5,37 @@ global:
 rule_files:
   - alerts.yml
 
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: [alertmanager:9093]
+
 scrape_configs:
+  - job_name: prometheus
+    static_configs:
+      - targets: [localhost:9090]
+
   - job_name: node
     static_configs:
 {% for host in groups['all'] %}
       - targets: ["{{ hostvars[host].private_ip }}:9100"]
+        labels:
+          instance: "{{ host }}"
+{% endfor %}
+
+  - job_name: ledger-api
+    metrics_path: /metrics
+    static_configs:
+{% for host in groups['app'] %}
+      - targets: ["{{ hostvars[host].private_ip }}:{{ hostvars[host].ledger_web_port }}"]
+        labels:
+          instance: "{{ host }}"
+{% endfor %}
+
+  - job_name: cadvisor
+    static_configs:
+{% for host in groups['app'] %}
+      - targets: ["{{ hostvars[host].private_ip }}:8082"]
         labels:
           instance: "{{ host }}"
 {% endfor %}

@@ -7,11 +7,14 @@ const envFile = path.join(__dirname, ".env");
 if (fs.existsSync(envFile)) process.loadEnvFile(envFile);
 
 const transactions = require("./TransactionService");
+const { observeRequest, metrics } = require("./metrics");
 
 const app = express();
 const api = express.Router();
 const port = Number(process.env.PORT || 4000);
 
+app.use(observeRequest);
+app.get("/metrics", metrics);
 app.use(express.urlencoded({ extended: true }));
 app.use(express.json());
 app.use(cors());

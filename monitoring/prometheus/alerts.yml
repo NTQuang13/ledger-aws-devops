@@ -1,0 +1,54 @@
+groups:
+  - name: ledger
+    rules:
+      - alert: HighHostCPU
+        expr: 100 * (1 - avg by (instance) (rate(node_cpu_seconds_total{job="node",mode="idle"}[5m]))) > 80
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "CPU usage on {{ $labels.instance }} is above 80%"
+
+      - alert: LedgerNotReady
+        expr: probe_success{job="ledger-http"} == 0 or up{job="ledger-http"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Ledger readiness check failed for {{ $labels.instance }}"
+
+      - alert: MetricsTargetDown
+        expr: up{job=~"node|ledger-api|cadvisor"} == 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Metrics target {{ $labels.job }} on {{ $labels.instance }} is down"
+
+      - alert: LedgerHighErrorRate
+        expr: |
+          (
+            sum by (instance) (rate(ledger_http_requests_total{job="ledger-api",status_code=~"5.."}[5m]))
+            /
+            sum by (instance) (rate(ledger_http_requests_total{job="ledger-api"}[5m]))
+          ) > 0.05
+          and on (instance)
+          sum by (instance) (increase(ledger_http_requests_total{job="ledger-api"}[5m])) >= 20
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Ledger on {{ $labels.instance }} has over 5% HTTP 5xx errors"
+
+      - alert: LedgerHighLatency
+        expr: |
+          histogram_quantile(0.95,
+            sum by (instance, le) (rate(ledger_http_request_duration_seconds_bucket{job="ledger-api"}[5m]))
+          ) > 1
+          and on (instance)
+          sum by (instance) (increase(ledger_http_requests_total{job="ledger-api"}[5m])) >= 20
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Ledger p95 latency on {{ $labels.instance }} is above 1 second"

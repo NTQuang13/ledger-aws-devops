@@ -1,0 +1,8 @@
+---
+monitoring_email_enabled: true
+monitoring_smtp_smarthost: smtp.gmail.com:587
+monitoring_smtp_from: your-account@gmail.com
+monitoring_smtp_username: your-account@gmail.com
+# Gmail: use an App Password. Keep the real values in ignored email.yml.
+monitoring_smtp_password: REPLACE_WITH_SMTP_APP_PASSWORD
+monitoring_email_to: recipient@example.com

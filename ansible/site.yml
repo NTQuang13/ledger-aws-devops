@@ -31,9 +31,21 @@
   roles:
     - app
 
+- name: Deploy cAdvisor on App EC2
+  hosts: app
+  become: true
+  gather_facts: false
+  tags: [monitoring]
+  tasks:
+    - name: Configure container metrics
+      ansible.builtin.import_role:
+        name: monitoring
+        tasks_from: cadvisor
+
 - name: Deploy monitoring
   hosts: monitoring
   become: true
   gather_facts: false
+  tags: [monitoring]
   roles:
     - monitoring

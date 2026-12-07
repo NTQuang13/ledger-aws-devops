@@ -1,0 +1,25 @@
+---
+- name: Copy cAdvisor Compose to App EC2
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/../monitoring/cadvisor/compose.yaml"
+    dest: /opt/ledger-cadvisor/
+    mode: "0644"
+    directory_mode: "0755"
+
+- name: Start cAdvisor on the private IP
+  ansible.builtin.command: docker compose up -d
+  args:
+    chdir: /opt/ledger-cadvisor
+  environment:
+    CADVISOR_BIND_ADDRESS: "{{ private_ip }}"
+  register: cadvisor_compose
+  changed_when: cadvisor_compose.stderr is search(' (Created|Recreated|Started|Removed)')
+
+- name: Check cAdvisor
+  ansible.builtin.uri:
+    url: "http://{{ private_ip }}:8082/healthz"
+  register: cadvisor_http
+  until: cadvisor_http.status == 200
+  retries: 20
+  delay: 3
+  when: not ansible_check_mode

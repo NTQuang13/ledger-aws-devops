@@ -1,2 +1,8 @@
 ---
 monitoring_root: /opt/ledger-monitoring
+monitoring_email_enabled: false
+monitoring_smtp_smarthost: ""
+monitoring_smtp_from: ""
+monitoring_smtp_username: ""
+monitoring_smtp_password: ""
+monitoring_email_to: ""
