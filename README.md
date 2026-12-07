@@ -46,11 +46,11 @@ curl -4fsS https://checkip.amazonaws.com
 
 Sửa `terraform.tfvars`.
 
-| Biến | Giá trị |
-| --- | --- |
-| `aws_region` | AWS Region muốn triển khai, mặc định `ap-southeast-1` |
-| `app_allowed_cidr` | IPv4 công khai của máy bạn kèm `/32`. Security Group dùng địa chỉ này cho SSH vào cả ba EC2 và truy cập App qua cổng 8080 |
-| `ssh_public_key_path` | Đường dẫn đến khóa công khai |
+| Biến                  | Giá trị                                                                                                                   |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| `aws_region`          | AWS Region muốn triển khai, mặc định `ap-southeast-1`                                                                     |
+| `app_allowed_cidr`    | IPv4 công khai của máy bạn kèm `/32`. Security Group dùng địa chỉ này cho SSH vào cả ba EC2 và truy cập App qua cổng 8080 |
+| `ssh_public_key_path` | Đường dẫn đến khóa công khai                                                                                              |
 
 Để bật webhook, lấy danh sách IPv4 hiện tại của dịch vụ gửi webhook GitHub. Chạy lại lệnh này trước khi lập plan nếu GitHub thay đổi dải IP. [GitHub Meta API](https://docs.github.com/en/rest/meta/meta#get-github-meta-information)
 
@@ -99,11 +99,11 @@ cp ansible/inventory/hosts.ini.example ansible/inventory/hosts.ini
 
 Cập nhật `hosts.ini` cho cả ba EC2 từ kết quả Terraform ở bước 2.
 
-| Trường | Giá trị |
-| --- | --- |
-| `ansible_host` | IPv4 công khai tương ứng với từng máy trong `public_ips`, dùng để SSH từ máy bạn |
-| `private_ip` | IPv4 riêng tương ứng trong `private_ips`. Máy Monitoring dùng các IP này để thu thập metrics và Nginx lắng nghe trên IP riêng của máy Jenkins |
-| `ansible_user` | `ubuntu` |
+| Trường         | Giá trị                                                                                                                                       |
+| -------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ansible_host` | IPv4 công khai tương ứng với từng máy trong `public_ips`, dùng để SSH từ máy bạn                                                              |
+| `private_ip`   | IPv4 riêng tương ứng trong `private_ips`. Máy Monitoring dùng các IP này để thu thập metrics và Nginx lắng nghe trên IP riêng của máy Jenkins |
+| `ansible_user` | `ubuntu`                                                                                                                                      |
 
 Kiểm tra SSH cả ba EC2 bằng lệnh `ping` của Ansible. Tùy chọn `accept-new` tự lưu host key vào `known_hosts` ở lần kết nối đầu tiên. Hãy đối chiếu IP trong inventory với Terraform trước khi chạy.
 
@@ -188,19 +188,19 @@ APP_HOST_KEY=$(ssh -i ~/.ssh/ledger-devops "ubuntu@$APP_PUBLIC_IP" \
 
 Trong **Manage Jenkins → Credentials**, tạo các credential sau. Dùng `openssl rand -hex 32` để tạo webhook secret.
 
-| ID | Kind | Giá trị |
-| --- | --- | --- |
-| `dockerhub-creds` | Username with password | Tên đăng nhập Docker Hub và access token |
-| `app-server-ssh` | SSH Username with private key | Username `ubuntu`, nội dung `~/.ssh/ledger-jenkins-deploy` và passphrase nếu có |
-| `github-checkout` | Username with password | Chỉ cần cho repo private dùng HTTPS. Nhập GitHub username và token có quyền đọc repo |
-| `github-webhook-secret` | Secret text | Chuỗi vừa tạo bằng `openssl` |
+| ID                      | Kind                          | Giá trị                                                                              |
+| ----------------------- | ----------------------------- | ------------------------------------------------------------------------------------ |
+| `dockerhub-creds`       | Username with password        | Tên đăng nhập Docker Hub và access token                                             |
+| `app-server-ssh`        | SSH Username with private key | Username `ubuntu`, nội dung `~/.ssh/ledger-jenkins-deploy` và passphrase nếu có      |
+| `github-checkout`       | Username with password        | Chỉ cần cho repo private dùng HTTPS. Nhập GitHub username và token có quyền đọc repo |
+| `github-webhook-secret` | Secret text                   | Chuỗi vừa tạo bằng `openssl`                                                         |
 
 Trong **Manage Jenkins → System**, thêm hai biến ở **Global properties → Environment variables**.
 
-| Biến | Giá trị |
-| --- | --- |
+| Biến                  | Giá trị                                  |
+| --------------------- | ---------------------------------------- |
 | `DOCKERHUB_NAMESPACE` | Namespace chứa hai repository Docker Hub |
-| `APP_PRIVATE_IP` | IPv4 riêng của EC2 App |
+| `APP_PRIVATE_IP`      | IPv4 riêng của EC2 App                   |
 
 ### Tạo job và webhook
 
@@ -219,7 +219,7 @@ Chạy trong thư mục gốc của repo trên máy bạn. Kiểm tra đang ở 
 git branch --show-current
 git status
 git add README.md
-git commit -m "docs: document GitHub webhook verification"
+git commit -m "document GitHub webhook verification"
 git push origin main
 git rev-parse HEAD
 ```
