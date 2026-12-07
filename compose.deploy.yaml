@@ -1,8 +1,0 @@
-services:
-  web:
-    build: !reset null
-    image: ${LEDGER_WEB_IMAGE:?Set LEDGER_WEB_IMAGE}
-
-  api:
-    build: !reset null
-    image: ${LEDGER_API_IMAGE:?Set LEDGER_API_IMAGE}

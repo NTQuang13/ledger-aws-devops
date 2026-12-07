@@ -211,6 +211,8 @@ Trong **Manage Jenkins → System**, thêm hai biến ở **Global properties �
 5. Chọn **Build Now** một lần. Trong **Console Output**, kiểm tra Jenkins checkout, build web, chạy test API/web, push hai image theo tag commit, deploy và nhận HTTP 200 từ `/api/readyz`. Pipeline dùng lại `/opt/ledger-app/.env` và volume MySQL của Compose project `ledger-app` do Ansible tạo.
 6. Sau khi build thủ công thành công, kiểm tra webhook theo hướng dẫn dưới đây.
 
+App dùng chung một file `compose.yaml`. Khi chạy Ansible, Docker Compose build mã nguồn với tag mặc định `ledger-web:local` và `ledger-api:local`. Khi Jenkins deploy, stage **Deploy and verify** trong `Jenkinsfile` chạy các lệnh qua SSH: gửi cấu hình sang EC2 App, đặt `LEDGER_WEB_IMAGE` và `LEDGER_API_IMAGE` theo SHA commit, pull hai image từ Docker Hub rồi chạy với `--no-build` và kiểm tra readiness. EC2 dùng image đã được Jenkins kiểm thử; volume MySQL vẫn được giữ lại.
+
 ### Kiểm tra push tự động kích hoạt Jenkins
 
 Chạy trong thư mục gốc của repo trên máy bạn. Kiểm tra đang ở nhánh `main` bằng `git branch --show-current`. Nếu có thay đổi muốn phát hành, commit các file đó trước. Có thể dùng chính thay đổi README để thử webhook.

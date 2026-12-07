@@ -1,5 +1,6 @@
 services:
   web:
+    image: ${LEDGER_WEB_IMAGE:-ledger-web:local}
     build: ./app/web
     ports:
       - "${WEB_BIND_ADDRESS}:${WEB_PORT}:80"
@@ -11,6 +12,7 @@ services:
     restart: unless-stopped
 
   api:
+    image: ${LEDGER_API_IMAGE:-ledger-api:local}
     build: ./app/api
     environment:
       DB_HOST: db
