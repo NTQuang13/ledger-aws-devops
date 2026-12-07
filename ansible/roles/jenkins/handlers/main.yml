@@ -1,0 +1,11 @@
+---
+- name: Validate the Nginx configuration
+  ansible.builtin.command: nginx -t
+  changed_when: false
+  listen: Reload the Jenkins webhook proxy
+
+- name: Reload Nginx
+  ansible.builtin.systemd_service:
+    name: nginx
+    state: reloaded
+  listen: Reload the Jenkins webhook proxy

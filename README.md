@@ -6,7 +6,7 @@ Bắt đầu ở thư mục gốc của repo. Chạy các lệnh Terraform trong
 
 ## 1. Chuẩn bị
 
-Cài Git, Terraform, AWS CLI, Ansible, OpenSSH và `curl` trên máy của bạn. Cấu hình AWS CLI và kiểm tra tài khoản đang dùng.
+Cài Git, Terraform, AWS CLI, Ansible, OpenSSH, `openssl`, `curl` và `jq` trên máy của bạn. Cấu hình AWS CLI và kiểm tra tài khoản đang dùng.
 
 ```sh
 aws sts get-caller-identity
@@ -52,6 +52,14 @@ Sửa `terraform.tfvars`.
 | `app_allowed_cidr` | IPv4 công khai của máy bạn kèm `/32`. Security Group dùng địa chỉ này cho SSH vào cả ba EC2 và truy cập App qua cổng 8080 |
 | `ssh_public_key_path` | Đường dẫn đến khóa công khai |
 
+Để bật webhook, lấy danh sách IPv4 hiện tại của dịch vụ gửi webhook GitHub. Chạy lại lệnh này trước khi lập plan nếu GitHub thay đổi dải IP. [GitHub Meta API](https://docs.github.com/en/rest/meta/meta#get-github-meta-information)
+
+```sh
+webhook_config=$(curl -fsS https://api.github.com/meta | jq -ce \
+  '{github_webhook_ipv4_cidrs: [.hooks[] | select(contains(":") | not)]} | select(.github_webhook_ipv4_cidrs | length > 0)') &&
+  printf '%s\n' "$webhook_config" > github-webhook.auto.tfvars.json
+```
+
 Tạo và xem plan trước khi áp dụng. Nếu plan yêu cầu thay thế EC2 hiện có, sao lưu dữ liệu cần giữ trên các máy đó trước khi chạy `apply`.
 
 ```sh
@@ -94,7 +102,7 @@ Cập nhật `hosts.ini` cho cả ba EC2 từ kết quả Terraform ở bước 
 | Trường | Giá trị |
 | --- | --- |
 | `ansible_host` | IPv4 công khai tương ứng với từng máy trong `public_ips`, dùng để SSH từ máy bạn |
-| `private_ip` | IPv4 riêng tương ứng với từng máy trong `private_ips`, dùng để Prometheus kết nối trong VPC |
+| `private_ip` | IPv4 riêng tương ứng trong `private_ips`. Máy Monitoring dùng các IP này để thu thập metrics và Nginx lắng nghe trên IP riêng của máy Jenkins |
 | `ansible_user` | `ubuntu` |
 
 Kiểm tra SSH cả ba EC2 bằng lệnh `ping` của Ansible. Tùy chọn `accept-new` tự lưu host key vào `known_hosts` ở lần kết nối đầu tiên. Hãy đối chiếu IP trong inventory với Terraform trước khi chạy.
@@ -128,7 +136,77 @@ printf '\nMở Ledger tại %s\n' "$APP_URL"
 
 Endpoint phải trả HTTP 200. Mở URL được in ra, thử tạo một giao dịch và tải lại trang để kiểm tra dữ liệu đã được lưu.
 
-## 5. Xóa hạ tầng
+## 5. Thiết lập Jenkins và GitHub webhook
+
+### Mở Jenkins và cài plugin
+
+Điền IP từ kết quả Terraform. Lấy mật khẩu khởi tạo và mở SSH tunnel. Giữ terminal chạy lệnh `ssh -N` rồi vào `http://localhost:8081` trên trình duyệt.
+
+```sh
+JENKINS_PUBLIC_IP=JENKINS_PUBLIC_IP_HERE
+APP_PUBLIC_IP=APP_PUBLIC_IP_HERE
+APP_PRIVATE_IP=APP_PRIVATE_IP_HERE
+
+ssh -i ~/.ssh/ledger-devops "ubuntu@$JENKINS_PUBLIC_IP" \
+  'sudo cat /var/lib/jenkins/secrets/initialAdminPassword'
+
+ssh -i ~/.ssh/ledger-devops -N -L 8081:127.0.0.1:8080 "ubuntu@$JENKINS_PUBLIC_IP"
+```
+
+Hoàn tất thiết lập Jenkins và tạo tài khoản admin. Trong **Manage Jenkins → Plugins**, kiểm tra đã cài **Git**, **Pipeline**, **Docker Pipeline**, **GitHub** (ID `github`) và **SSH Agent**. Giữ ít nhất một executor trên nút **Built-In Node** để chạy job Ledger. [Jenkins GitHub plugin](https://plugins.jenkins.io/github/)
+
+### Chuẩn bị Docker Hub và SSH
+
+Trong Docker Hub, tạo hai repository public `ledger-api` và `ledger-web` trong cùng một namespace. Tạo access token có quyền ghi vào hai repository. EC2 App sẽ pull hai image này theo tag của commit.
+
+Mở terminal khác, đặt lại ba biến IP ở trên, rồi tạo khóa riêng cho Jenkins. Thêm khóa công khai vào EC2 App bằng khóa quản trị hiện có.
+
+```sh
+ssh-keygen -t rsa -b 4096 -f ~/.ssh/ledger-jenkins-deploy
+ssh-copy-id -i ~/.ssh/ledger-jenkins-deploy.pub \
+  -o IdentityFile="$HOME/.ssh/ledger-devops" "ubuntu@$APP_PUBLIC_IP"
+```
+
+Đọc host key qua kết nối SSH quản trị vào App và lưu khóa đó cho Jenkins theo IP riêng của App. Lặp lại bước này nếu bạn dựng lại EC2 App.
+
+```sh
+APP_HOST_KEY=$(ssh -i ~/.ssh/ledger-devops "ubuntu@$APP_PUBLIC_IP" \
+  'cut -d " " -f 1,2 /etc/ssh/ssh_host_ed25519_key.pub') &&
+  printf '%s %s\n' "$APP_PRIVATE_IP" "$APP_HOST_KEY" |
+  ssh -i ~/.ssh/ledger-devops "ubuntu@$JENKINS_PUBLIC_IP" \
+    'sudo install -d -m 0700 -o jenkins -g jenkins /var/lib/jenkins/.ssh &&
+     sudo -u jenkins tee /var/lib/jenkins/.ssh/ledger-app-known-hosts >/dev/null &&
+     sudo chmod 0600 /var/lib/jenkins/.ssh/ledger-app-known-hosts'
+```
+
+Trong **Manage Jenkins → Credentials**, tạo các credential sau. Dùng `openssl rand -hex 32` để tạo webhook secret.
+
+| ID | Kind | Giá trị |
+| --- | --- | --- |
+| `dockerhub-creds` | Username with password | Tên đăng nhập Docker Hub và access token |
+| `app-server-ssh` | SSH Username with private key | Username `ubuntu`, nội dung `~/.ssh/ledger-jenkins-deploy` và passphrase nếu có |
+| `github-checkout` | Username with password | Chỉ cần cho repo private dùng HTTPS. Nhập GitHub username và token có quyền đọc repo |
+| `github-webhook-secret` | Secret text | Chuỗi vừa tạo bằng `openssl` |
+
+Trong **Manage Jenkins → System**, thêm hai biến ở **Global properties → Environment variables**.
+
+| Biến | Giá trị |
+| --- | --- |
+| `DOCKERHUB_NAMESPACE` | Namespace chứa hai repository Docker Hub |
+| `APP_PRIVATE_IP` | IPv4 riêng của EC2 App |
+
+### Tạo job và webhook
+
+1. Push commit có `Jenkinsfile` lên nhánh `main`. Trong Jenkins, chọn **New Item → Pipeline** và đặt tên `ledger`.
+2. Bật **GitHub hook trigger for GITScm polling**. Chọn **Pipeline script from SCM → Git**. Điền URL HTTPS của repo, chọn `github-checkout` nếu repo private, đặt **Branch Specifier** là `*/main` và **Script Path** là `Jenkinsfile`. Lưu job.
+3. Trong **Manage Jenkins → System → GitHub**, mở **Advanced**, chọn **Add shared secret** và chọn credential `github-webhook-secret`. Chọn thuật toán SHA-256 nếu Jenkins hiển thị lựa chọn. [Cấu hình shared secret của Jenkins GitHub plugin](https://github.com/jenkinsci/github-plugin/blob/master/src/main/resources/org/jenkinsci/plugins/github/config/GitHubPluginConfig/config.groovy)
+4. Trong GitHub, vào **Settings → Webhooks → Add webhook**. Điền **Payload URL** là `http://JENKINS_PUBLIC_IP:8080/github-webhook/`, **Content type** là `application/json` và **Secret** là cùng chuỗi đã lưu trong Jenkins. Chọn **Just the push event** và bật **Active**. Nginx chỉ chuyển tiếp yêu cầu `POST` tới đường dẫn webhook. Security Group chỉ cho phép IPv4 webhook của GitHub vào cổng này. URL lab dùng HTTP. Khi có tên miền và chứng chỉ, GitHub khuyến nghị HTTPS. [Tạo webhook trên GitHub](https://docs.github.com/en/webhooks/using-webhooks/creating-webhooks) · [Khuyến nghị bảo mật webhook](https://docs.github.com/en/webhooks/using-webhooks/best-practices-for-using-webhooks)
+5. Chọn **Build Now** một lần. Trong **Console Output**, kiểm tra Jenkins checkout, build web, chạy test API/web, push hai image theo tag commit, deploy và nhận HTTP 200 từ `/api/readyz`. Pipeline dùng lại `/opt/ledger-app/.env` và volume MySQL của Compose project `ledger-app` do Ansible tạo.
+6. Push một commit mới lên `main`. Kiểm tra GitHub **Recent deliveries** có sự kiện `push` trả `2xx` và Jenkins tự tạo build cho commit mới. Nếu delivery timeout, đối chiếu IP EC2 Jenkins và Security Group. Nếu có `2xx` nhưng job chưa chạy, kiểm tra trigger, URL repo và nhánh trong SCM.
+
+Sau khi bật CI/CD, dùng Jenkins để phát hành Ledger. Chạy lại toàn bộ playbook Ansible sẽ triển khai `HEAD` từ máy bạn theo bước 3.
+
+## 6. Xóa hạ tầng
 
 Sao lưu dữ liệu cần giữ trước khi xóa hạ tầng. Giữ Terraform state để Terraform theo dõi tài nguyên đã tạo, rồi xem danh sách tài nguyên trước khi xác nhận.
 

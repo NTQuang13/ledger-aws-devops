@@ -1,5 +1,6 @@
 locals {
-  app_web_port = 8080
+  app_web_port         = 8080
+  jenkins_webhook_port = 8080
 }
 
 resource "aws_security_group" "server" {
@@ -47,6 +48,26 @@ resource "aws_vpc_security_group_ingress_rule" "app_web" {
   from_port         = local.app_web_port
   to_port           = local.app_web_port
   cidr_ipv4         = var.app_allowed_cidr
+}
+
+resource "aws_vpc_security_group_ingress_rule" "app_ssh_from_jenkins" {
+  security_group_id            = aws_security_group.server["app"].id
+  referenced_security_group_id = aws_security_group.server["jenkins"].id
+  description                  = "Ledger deployments from Jenkins"
+  ip_protocol                  = "tcp"
+  from_port                    = 22
+  to_port                      = 22
+}
+
+resource "aws_vpc_security_group_ingress_rule" "jenkins_webhook" {
+  for_each = var.github_webhook_ipv4_cidrs
+
+  security_group_id = aws_security_group.server["jenkins"].id
+  description       = "GitHub webhook deliveries"
+  ip_protocol       = "tcp"
+  from_port         = local.jenkins_webhook_port
+  to_port           = local.jenkins_webhook_port
+  cidr_ipv4         = each.value
 }
 
 resource "aws_vpc_security_group_ingress_rule" "app_health" {

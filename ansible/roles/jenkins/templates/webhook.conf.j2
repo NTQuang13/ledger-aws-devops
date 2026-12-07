@@ -1,0 +1,16 @@
+server {
+    listen {{ private_ip }}:8080 default_server;
+    server_name _;
+
+    location = /github-webhook/ {
+        limit_except POST {
+            deny all;
+        }
+        client_max_body_size 25m;
+        proxy_pass http://127.0.0.1:8080;
+    }
+
+    location / {
+        return 404;
+    }
+}

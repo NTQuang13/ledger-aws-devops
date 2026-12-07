@@ -1,7 +1,7 @@
 ---
-- name: Install Java for Jenkins
+- name: Install Java and the SSH client for Jenkins
   ansible.builtin.apt:
-    name: [fontconfig, openjdk-21-jre]
+    name: [fontconfig, openjdk-21-jre, openssh-client]
     lock_timeout: 180
 
 - name: Download the Jenkins LTS signing key
@@ -54,3 +54,29 @@
   retries: 30
   delay: 5
   when: not ansible_check_mode
+
+- name: Install Nginx for the GitHub webhook
+  ansible.builtin.apt:
+    name: nginx
+    lock_timeout: 180
+
+- name: Remove the default Nginx site
+  ansible.builtin.file:
+    path: /etc/nginx/sites-enabled/default
+    state: absent
+  notify: Reload the Jenkins webhook proxy
+
+- name: Proxy the GitHub webhook to Jenkins
+  ansible.builtin.template:
+    src: webhook.conf.j2
+    dest: /etc/nginx/conf.d/jenkins-webhook.conf
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Reload the Jenkins webhook proxy
+
+- name: Enable and start the Jenkins webhook proxy
+  ansible.builtin.systemd_service:
+    name: nginx
+    enabled: true
+    state: started

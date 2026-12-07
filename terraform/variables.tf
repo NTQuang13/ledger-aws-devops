@@ -20,6 +20,19 @@ variable "ssh_public_key_path" {
   default     = "~/.ssh/ledger-devops.pub"
 }
 
+variable "github_webhook_ipv4_cidrs" {
+  description = "GitHub webhook IPv4 CIDRs from the hooks field of https://api.github.com/meta."
+  type        = set(string)
+  default     = []
+
+  validation {
+    condition = alltrue([
+      for cidr in var.github_webhook_ipv4_cidrs : can(cidrnetmask(cidr)) && !endswith(cidr, "/0")
+    ])
+    error_message = "Use GitHub's webhook IPv4 CIDRs. The webhook cannot be open to all IPv4 addresses."
+  }
+}
+
 variable "ubuntu_ami_id" {
   description = "Optional Ubuntu 24.04 LTS amd64 AMI ID in the selected region. Null resolves Canonical's current AMI."
   type        = string
