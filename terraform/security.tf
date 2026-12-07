@@ -89,3 +89,12 @@ resource "aws_vpc_security_group_ingress_rule" "node_exporter" {
   from_port                    = 9100
   to_port                      = 9100
 }
+
+resource "aws_vpc_security_group_ingress_rule" "cadvisor" {
+  security_group_id            = aws_security_group.server["app"].id
+  referenced_security_group_id = aws_security_group.server["monitoring"].id
+  description                  = "Container metrics from monitoring"
+  ip_protocol                  = "tcp"
+  from_port                    = 8082
+  to_port                      = 8082
+}
