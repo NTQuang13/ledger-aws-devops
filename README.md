@@ -1,180 +1,179 @@
-# Triển khai Ledger trên AWS EC2
+# Ledger — CI/CD trên AWS EC2
 
-Terraform tạo ba EC2 Ubuntu 24.04 trong cùng một public subnet. Playbook Ansible cấu hình cả ba máy và triển khai Ledger trên EC2 App.
+Ứng dụng ba tầng **React/Nginx → Express → MySQL**, triển khai bằng Docker trên ba EC2 Ubuntu:
 
-Bắt đầu ở thư mục gốc của repo. Chạy các lệnh Terraform trong `terraform/`.
+| EC2 | Chức năng |
+| --- | --- |
+| App | Chạy Ledger, cAdvisor và Node Exporter |
+| Jenkins | Build, test, push image và deploy |
+| Monitoring | Prometheus, Grafana và Alertmanager gửi Email |
+
+Terraform tạo hạ tầng; Ansible cấu hình server. Cả ba EC2 dùng public subnet. Chạy Terraform trong `terraform/`, các lệnh còn lại từ thư mục gốc repo trên máy bạn, trừ khi có ghi khác.
 
 ## 1. Chuẩn bị
 
-Cài Git, Terraform, AWS CLI, Ansible, OpenSSH, `openssl`, `curl` và `jq` trên máy của bạn. Cấu hình AWS CLI và kiểm tra tài khoản đang dùng.
+Cài Git, OpenSSH, Python 3, `curl`, `jq`, `openssl`, [Terraform](https://developer.hashicorp.com/terraform/install), [AWS CLI](https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html) và [Ansible](https://docs.ansible.com/projects/ansible/latest/installation_guide/intro_installation.html). Các lệnh dưới đây dùng Bash trên Linux/Ubuntu WSL2.
+
+Cần tài khoản AWS có quyền tạo hạ tầng EC2/VPC và đọc public SSM parameter Ubuntu AMI, GitHub có quyền tạo webhook, Docker Hub và tài khoản SMTP.
+
+Fork [repo gốc](https://github.com/NTQuang13/ledger-aws-devops), rồi clone bản fork của bạn. Thay `YOUR_GITHUB_USERNAME` bằng tên thật:
 
 ```sh
+git clone https://github.com/YOUR_GITHUB_USERNAME/ledger-aws-devops.git
+cd ledger-aws-devops
+aws configure
 aws sts get-caller-identity
 ```
 
-Nếu chưa có khóa riêng cho dự án, tạo cặp khóa RSA và nạp khóa riêng vào SSH agent.
+Tạo khóa RSA nếu chưa có và nạp khóa vào SSH agent:
 
 ```sh
 mkdir -p ~/.ssh
 ssh-keygen -t rsa -b 4096 -f ~/.ssh/ledger-devops
-```
-
-```sh
 eval "$(ssh-agent -s)"
 ssh-add ~/.ssh/ledger-devops
 ```
 
-Terraform dùng khóa công khai `~/.ssh/ledger-devops.pub`. Nếu dùng tên khóa khác, sửa `ssh_public_key_path` và đường dẫn khóa trong lệnh `ssh-add`.
-
-## 2. Tạo hạ tầng bằng Terraform
-
-Vào thư mục Terraform.
+## 2. Tạo hạ tầng
 
 ```sh
 cd terraform
-```
-
-Nếu chưa có `terraform.tfvars`, tạo file từ mẫu. Sau đó lấy IPv4 công khai của máy bạn.
-
-```sh
 cp terraform.tfvars.example terraform.tfvars
-```
-
-```sh
 curl -4fsS https://checkip.amazonaws.com
 ```
 
-Sửa `terraform.tfvars`.
+Sửa `terraform.tfvars`: chọn Region, điền IP public máy bạn kèm `/32` vào `app_allowed_cidr`, giữ đường dẫn public key `~/.ssh/ledger-devops.pub`.
 
-| Biến                  | Giá trị                                                                                                                   |
-| --------------------- | ------------------------------------------------------------------------------------------------------------------------- |
-| `aws_region`          | AWS Region muốn triển khai, mặc định `ap-southeast-1`                                                                     |
-| `app_allowed_cidr`    | IPv4 công khai của máy bạn kèm `/32`. Security Group dùng địa chỉ này cho SSH vào cả ba EC2 và truy cập App qua cổng 8080 |
-| `ssh_public_key_path` | Đường dẫn đến khóa công khai                                                                                              |
-
-Để bật webhook, lấy danh sách IPv4 hiện tại của dịch vụ gửi webhook GitHub. Chạy lại lệnh này trước khi lập plan nếu GitHub thay đổi dải IP. [GitHub Meta API](https://docs.github.com/en/rest/meta/meta#get-github-meta-information)
+Lấy dải IPv4 webhook từ [GitHub Meta API](https://docs.github.com/en/rest/meta/meta#get-github-meta-information):
 
 ```sh
 webhook_config=$(curl -fsS https://api.github.com/meta | jq -ce \
   '{github_webhook_ipv4_cidrs: [.hooks[] | select(contains(":") | not)]} | select(.github_webhook_ipv4_cidrs | length > 0)') &&
   printf '%s\n' "$webhook_config" > github-webhook.auto.tfvars.json
-```
 
-Tạo và xem plan trước khi áp dụng. Nếu plan yêu cầu thay thế EC2 hiện có, sao lưu dữ liệu cần giữ trên các máy đó trước khi chạy `apply`.
-
-```sh
 terraform init
 terraform validate
 terraform plan -out=tfplan
-```
-
-```sh
 terraform apply tfplan
 ```
 
-Lấy ID, IP của ba EC2 và URL của App để dùng ở các bước sau.
+Xem IP và lưu các biến dùng ở bước tiếp theo:
 
 ```sh
-terraform output -json instance_ids
 terraform output -json public_ips
 terraform output -json private_ips
-terraform output -raw app_url
-```
 
-Trong AWS Console, vào **EC2 → Instances** ở đúng Region. Đối chiếu ID từ Terraform và kiểm tra cả ba máy ở trạng thái **Running**, vượt qua **Status checks**, có IPv4 công khai và cùng **Subnet ID**.
-
-## 3. Chạy Ansible trên ba EC2
-
-Quay về thư mục gốc của repo.
-
-```sh
+APP_PUBLIC_IP=$(terraform output -json public_ips | jq -r '.app')
+JENKINS_PUBLIC_IP=$(terraform output -json public_ips | jq -r '.jenkins')
+MONITORING_PUBLIC_IP=$(terraform output -json public_ips | jq -r '.monitoring')
+APP_PRIVATE_IP=$(terraform output -json private_ips | jq -r '.app')
+APP_URL=$(terraform output -raw app_url)
 cd ..
 ```
 
-Nếu chưa có inventory, tạo `hosts.ini` từ [file mẫu](ansible/inventory/hosts.ini.example).
+Trong AWS Console, chọn đúng Region và kiểm tra ba EC2 **Running**, vượt qua **Status checks**, có public IP. Khi mở terminal mới, đặt lại các biến IP ở trên bằng giá trị thật.
+
+## 3. Cấu hình Ansible và Email
+
+Tạo inventory lần đầu:
 
 ```sh
 cp ansible/inventory/hosts.ini.example ansible/inventory/hosts.ini
 ```
 
-Cập nhật `hosts.ini` cho cả ba EC2 từ kết quả Terraform ở bước 2.
+Sửa từng host trong `hosts.ini`: `ansible_host` là public IP, `private_ip` là private IP tương ứng từ Terraform. Giữ `ansible_user=ubuntu`. Điền IP thật, không điền tên biến shell.
 
-| Trường         | Giá trị                                                                                                                                       |
-| -------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ansible_host` | IPv4 công khai tương ứng với từng máy trong `public_ips`, dùng để SSH từ máy bạn                                                              |
-| `private_ip`   | IPv4 riêng tương ứng trong `private_ips`. Máy Monitoring dùng các IP này để thu thập metrics và Nginx lắng nghe trên IP riêng của máy Jenkins |
-| `ansible_user` | `ubuntu`                                                                                                                                      |
-
-Kiểm tra SSH cả ba EC2 bằng lệnh `ping` của Ansible. Tùy chọn `accept-new` tự lưu host key vào `known_hosts` ở lần kết nối đầu tiên. Hãy đối chiếu IP trong inventory với Terraform trước khi chạy.
+Để bật Email, tạo file SMTP:
 
 ```sh
-ansible all -i ansible/inventory/hosts.ini -m ping \
-  --ssh-common-args='-o StrictHostKeyChecking=accept-new'
+cp monitoring/email.yml.example monitoring/email.yml
+chmod 600 monitoring/email.yml
 ```
 
-Nếu host key đã lưu thay đổi, SSH sẽ từ chối kết nối. Kiểm tra EC2 và đối chiếu fingerprint mới trước khi cập nhật `known_hosts`. Nếu kết nối báo timeout, kiểm tra IP trong inventory và IPv4 đã điền vào `app_allowed_cidr`.
+Sửa `monitoring/email.yml`, ví dụ dùng Gmail:
 
-Playbook cài Docker và Node Exporter trên cả ba EC2, triển khai Ledger trên App, cài Jenkins LTS trên máy Jenkins và khởi động stack trên máy Monitoring.
+```yaml
+monitoring_email_enabled: true
+monitoring_smtp_smarthost: smtp.gmail.com:587
+monitoring_smtp_from: your-account@gmail.com
+monitoring_smtp_username: your-account@gmail.com
+monitoring_smtp_password: "YOUR_APP_PASSWORD"
+monitoring_email_to: recipient@example.com
+```
 
-Ledger được triển khai từ commit `HEAD` của repo trên máy bạn. Commit phần mã nguồn muốn triển khai trước khi chạy. Nếu App EC2 đang có một bộ Docker Compose cũ chiếm cổng 8080, dừng bộ đó trước và giữ lại volume MySQL nếu cần dữ liệu.
+Với Gmail, bật xác minh hai bước rồi tạo [App Password](https://myaccount.google.com/apppasswords); xem [hướng dẫn Google](https://support.google.com/accounts/answer/185833). Dùng mật khẩu vừa tạo cho `monitoring_smtp_password`. File thật được Git bỏ qua. Nếu chưa cần Email, có thể chưa tạo file này.
+
+Kiểm tra kết nối cả ba EC2, sau đó chạy toàn bộ playbook:
 
 ```sh
-ansible-playbook -i ansible/inventory/hosts.ini ansible/site.yml
+ansible all -i ansible/inventory/hosts.ini --private-key ~/.ssh/ledger-devops \
+  -m ping --ssh-common-args='-o StrictHostKeyChecking=accept-new'
+
+ansible-playbook -i ansible/inventory/hosts.ini --private-key ~/.ssh/ledger-devops ansible/site.yml
 ```
 
-Trong `PLAY RECAP`, cả ba máy phải báo `failed=0` và `unreachable=0`.
+Cả ba host cần có `failed=0`, `unreachable=0`. Playbook cài Docker, Node Exporter, Jenkins, triển khai App, cAdvisor và stack Monitoring. App được triển khai từ commit `HEAD` trên máy bạn; sửa App thì cần commit trước khi chạy playbook.
 
 ## 4. Kiểm tra App
 
-Thay URL mẫu bằng giá trị `app_url` lấy ở bước 2.
+Chạy trên máy cá nhân:
 
 ```sh
-APP_URL=http://APP_PUBLIC_IP:8080
 curl -fsS --max-time 10 "$APP_URL/api/readyz"
-printf '\nMở Ledger tại %s\n' "$APP_URL"
+curl -I --max-time 10 "$APP_URL/metrics"
 ```
 
-Endpoint phải trả HTTP 200. Mở URL được in ra, thử tạo một giao dịch và tải lại trang để kiểm tra dữ liệu đã được lưu.
+Readiness phải trả `{"status":"ready"}`; `/metrics` phải trả HTTP 200 và `Content-Type: text/plain...`. Mở `$APP_URL` trên trình duyệt, thử tạo giao dịch và tải lại trang.
 
-## 5. Thiết lập Jenkins và GitHub webhook
-
-### Mở Jenkins và cài plugin
-
-Điền IP từ kết quả Terraform. Lấy mật khẩu khởi tạo và mở SSH tunnel. Giữ terminal chạy lệnh `ssh -N` rồi vào `http://localhost:8081` trên trình duyệt.
+SSH vào Monitoring khi cần kiểm tra kết nối nội bộ:
 
 ```sh
-JENKINS_PUBLIC_IP=JENKINS_PUBLIC_IP_HERE
-APP_PUBLIC_IP=APP_PUBLIC_IP_HERE
-APP_PRIVATE_IP=APP_PRIVATE_IP_HERE
+ssh -i ~/.ssh/ledger-devops "ubuntu@$MONITORING_PUBLIC_IP"
+```
 
+**Trong EC2 Monitoring**, thay IP mẫu rồi chạy:
+
+```sh
+APP_PRIVATE_IP=APP_PRIVATE_IP_HERE
+curl -I --max-time 10 "http://$APP_PRIVATE_IP:8080/metrics"
+curl -fsS --max-time 10 "http://$APP_PRIVATE_IP:8082/healthz"
+exit
+```
+
+cAdvisor phải trả `ok`. Dùng `exit` để về máy cá nhân trước các bước tiếp theo.
+
+## 5. Thiết lập Jenkins
+
+### Mở Jenkins
+
+Lấy mật khẩu ban đầu rồi mở tunnel trên máy cá nhân:
+
+```sh
 ssh -i ~/.ssh/ledger-devops "ubuntu@$JENKINS_PUBLIC_IP" \
   'sudo cat /var/lib/jenkins/secrets/initialAdminPassword'
 
 ssh -i ~/.ssh/ledger-devops -N -L 8081:127.0.0.1:8080 "ubuntu@$JENKINS_PUBLIC_IP"
 ```
 
-Hoàn tất thiết lập Jenkins và tạo tài khoản admin. Trong **Manage Jenkins → Plugins**, kiểm tra đã cài **Git**, **Pipeline**, **Docker Pipeline**, **GitHub** (ID `github`) và **SSH Agent**. Giữ ít nhất một executor trên nút **Built-In Node** để chạy job Ledger. [Jenkins GitHub plugin](https://plugins.jenkins.io/github/)
+Giữ terminal tunnel chạy, mở `http://localhost:8081`, hoàn tất thiết lập và tạo admin. `ssh -N` đứng chờ là bình thường. Các lệnh tiếp theo chạy ở terminal khác; đặt lại các biến IP và nạp khóa SSH nếu cần.
 
-### Chuẩn bị Docker Hub và SSH
+Cài plugin **Git**, **Pipeline**, **Docker Pipeline** (`docker-workflow`), **GitHub** (`github`) và **SSH Agent**. Restart nếu được yêu cầu. Giữ ít nhất một executor trên **Built-In Node**.
 
-Trong Docker Hub, tạo hai repository public `ledger-api` và `ledger-web` trong cùng một namespace. Tạo access token có quyền ghi vào hai repository. EC2 App sẽ pull hai image này theo tag của commit.
+### Chuẩn bị Docker Hub và khóa deploy
 
-Mở terminal khác, đặt lại ba biến IP ở trên, rồi tạo khóa riêng cho Jenkins. Thêm khóa công khai vào EC2 App bằng khóa quản trị hiện có.
+Tạo hai repository Docker Hub **public**: `ledger-api`, `ledger-web`, cùng một namespace. Ví dụ `mydockeruser/ledger-api` thì namespace là `mydockeruser`. Tạo access token có quyền ghi.
+
+Trên máy cá nhân, tạo khóa riêng cho Jenkins và cài public key lên App:
 
 ```sh
 ssh-keygen -t rsa -b 4096 -f ~/.ssh/ledger-jenkins-deploy
 ssh-copy-id -f -i ~/.ssh/ledger-jenkins-deploy.pub \
-  -o IdentityFile="$HOME/.ssh/ledger-devops" "ubuntu@$APP_PUBLIC_IP"
+  -o IdentitiesOnly=yes -o IdentityFile="$HOME/.ssh/ledger-devops" "ubuntu@$APP_PUBLIC_IP"
+
+ssh -o IdentitiesOnly=yes -i ~/.ssh/ledger-jenkins-deploy "ubuntu@$APP_PUBLIC_IP" 'whoami'
 ```
 
-Tùy chọn `-f` bỏ qua bước lọc khóa đã cài, vì kết nối bằng khóa quản trị có thể khiến `ssh-copy-id` bỏ qua khóa deploy. Chạy lệnh thêm khóa một lần, rồi kiểm tra khóa deploy đăng nhập được và trả về `ubuntu`.
-
-```sh
-ssh -o IdentitiesOnly=yes -i ~/.ssh/ledger-jenkins-deploy \
-  "ubuntu@$APP_PUBLIC_IP" 'whoami'
-```
-
-Đọc host key qua kết nối SSH quản trị vào App và lưu khóa đó cho Jenkins theo IP riêng của App. Lặp lại bước này nếu bạn dựng lại EC2 App.
+Lệnh kiểm tra phải trả `ubuntu`. Lưu host key App cho Jenkins theo private IP:
 
 ```sh
 APP_HOST_KEY=$(ssh -i ~/.ssh/ledger-devops "ubuntu@$APP_PUBLIC_IP" \
@@ -186,130 +185,75 @@ APP_HOST_KEY=$(ssh -i ~/.ssh/ledger-devops "ubuntu@$APP_PUBLIC_IP" \
      sudo chmod 0600 /var/lib/jenkins/.ssh/ledger-app-known-hosts'
 ```
 
-Trong **Manage Jenkins → Credentials**, tạo các credential sau. Dùng `openssl rand -hex 32` để tạo webhook secret.
+### Credentials và Pipeline job
 
-| ID                      | Kind                          | Giá trị                                                                              |
-| ----------------------- | ----------------------------- | ------------------------------------------------------------------------------------ |
-| `dockerhub-creds`       | Username with password        | Tên đăng nhập Docker Hub và access token                                             |
-| `app-server-ssh`        | SSH Username with private key | Username `ubuntu`, nội dung `~/.ssh/ledger-jenkins-deploy` và passphrase nếu có      |
-| `github-checkout`       | Username with password        | Chỉ cần cho repo private dùng HTTPS. Nhập GitHub username và token có quyền đọc repo |
-| `github-webhook-secret` | Secret text                   | Chuỗi vừa tạo bằng `openssl`                                                         |
+Trong **Manage Jenkins → Credentials → System → Global credentials**, tạo:
 
-Trong **Manage Jenkins → System**, thêm hai biến ở **Global properties → Environment variables**.
+| ID | Kind | Giá trị |
+| --- | --- | --- |
+| `dockerhub-creds` | Username with password | Username Docker Hub và access token |
+| `app-server-ssh` | SSH Username with private key | Username `ubuntu`, nội dung `~/.ssh/ledger-jenkins-deploy`, passphrase nếu có |
+| `github-checkout` | Username with password | Chỉ cần cho repo private: GitHub username và token có quyền đọc repo |
+| `github-webhook-secret` | Secret text | Chuỗi tạo bằng `openssl rand -hex 32` |
 
-| Biến                  | Giá trị                                  |
-| --------------------- | ---------------------------------------- |
-| `DOCKERHUB_NAMESPACE` | Namespace chứa hai repository Docker Hub |
-| `APP_PRIVATE_IP`      | IPv4 riêng của EC2 App                   |
+Credential SSH dùng file private, **không dùng file `.pub`**. Giữ lại đúng chuỗi webhook secret để nhập trên GitHub.
 
-### Tạo job và webhook
+Trong **Manage Jenkins → System → Global properties → Environment variables**, thêm:
 
-1. Push commit có `Jenkinsfile` lên nhánh `main`. Trong Jenkins, chọn **New Item → Pipeline** và đặt tên `ledger`.
-2. Bật **GitHub hook trigger for GITScm polling**. Chọn **Pipeline script from SCM → Git**. Điền URL HTTPS của repo, chọn `github-checkout` nếu repo private, đặt **Branch Specifier** là `*/main` và **Script Path** là `Jenkinsfile`. Lưu job.
-3. Trong **Manage Jenkins → System → GitHub**, mở **Advanced**, chọn **Add shared secret** và chọn credential `github-webhook-secret`. Chọn thuật toán SHA-256 nếu Jenkins hiển thị lựa chọn. [Cấu hình shared secret của Jenkins GitHub plugin](https://github.com/jenkinsci/github-plugin/blob/master/src/main/resources/org/jenkinsci/plugins/github/config/GitHubPluginConfig/config.groovy)
-4. Trong GitHub, vào **Settings → Webhooks → Add webhook**. Điền **Payload URL** là `http://JENKINS_PUBLIC_IP:8080/github-webhook/`, **Content type** là `application/json` và **Secret** là cùng chuỗi đã lưu trong Jenkins. Chọn **Just the push event** và bật **Active**. Nginx chỉ chuyển tiếp yêu cầu `POST` tới đường dẫn webhook. Security Group chỉ cho phép IPv4 webhook của GitHub vào cổng này. URL lab dùng HTTP. Khi có tên miền và chứng chỉ, GitHub khuyến nghị HTTPS. [Tạo webhook trên GitHub](https://docs.github.com/en/webhooks/using-webhooks/creating-webhooks) · [Khuyến nghị bảo mật webhook](https://docs.github.com/en/webhooks/using-webhooks/best-practices-for-using-webhooks)
-5. Chọn **Build Now** một lần. Trong **Console Output**, kiểm tra Jenkins checkout, build web, chạy test API/web, push hai image theo tag commit, deploy và nhận HTTP 200 từ `/api/readyz`. Pipeline dùng lại `/opt/ledger-app/.env` và volume MySQL của Compose project `ledger-app` do Ansible tạo.
-6. Sau khi build thủ công thành công, kiểm tra webhook theo hướng dẫn dưới đây.
+| Name | Value |
+| --- | --- |
+| `DOCKERHUB_NAMESPACE` | Namespace Docker Hub của bạn |
+| `APP_PRIVATE_IP` | Private IP của EC2 App |
 
-App dùng chung một file `compose.yaml`. Khi chạy Ansible, Docker Compose build mã nguồn với tag mặc định `ledger-web:local` và `ledger-api:local`. Khi Jenkins deploy, stage **Deploy and verify** trong `Jenkinsfile` chạy các lệnh qua SSH: gửi cấu hình sang EC2 App, đặt `LEDGER_WEB_IMAGE` và `LEDGER_API_IMAGE` theo SHA commit, pull hai image từ Docker Hub rồi chạy với `--no-build` và kiểm tra readiness. EC2 dùng image đã được Jenkins kiểm thử; volume MySQL vẫn được giữ lại.
+Tạo **New Item → Pipeline**, tên `ledger`:
 
-### Kiểm tra push tự động kích hoạt Jenkins
+1. Bật **GitHub hook trigger for GITScm polling**.
+2. Chọn **Pipeline script from SCM → Git**.
+3. Repository URL: `https://github.com/YOUR_GITHUB_USERNAME/ledger-aws-devops.git`; chọn `github-checkout` nếu repo private.
+4. Branch: `*/main`; Script Path: `Jenkinsfile`.
+5. Lưu, chọn **Build Now**, chờ `Finished: SUCCESS`.
 
-Chạy trong thư mục gốc của repo trên máy bạn. Kiểm tra đang ở nhánh `main` bằng `git branch --show-current`. Nếu có thay đổi muốn phát hành, commit các file đó trước. Có thể dùng chính thay đổi README để thử webhook.
+Pipeline checkout → build → test → build image → push Docker Hub → deploy và kiểm tra readiness. Hai image dùng tag SHA của commit và giữ lại volume MySQL.
+
+## 6. GitHub webhook và phát hành
+
+Trong **Manage Jenkins → System → GitHub → Advanced → Add shared secret**, chọn `github-webhook-secret`, lưu cấu hình.
+
+Trên repo GitHub của bạn, vào **Settings → Webhooks → Add webhook**:
+
+| Trường | Giá trị |
+| --- | --- |
+| Payload URL | `http://JENKINS_PUBLIC_IP_HERE:8080/github-webhook/` — thay bằng IP thật |
+| Content type | `application/json` |
+| Secret | Cùng chuỗi đã lưu trong Jenkins |
+| Events / Active | **Just the push event**, bật **Active** |
+
+Sau khi build thủ công thành công, thử webhook từ thư mục gốc repo:
 
 ```sh
-git branch --show-current
-git status
-git add README.md
-git commit -m "document GitHub webhook verification"
+git commit --allow-empty -m "ci: verify GitHub webhook"
 git push origin main
 git rev-parse HEAD
 ```
 
-Nếu repo đã sạch và chỉ muốn thử webhook, chạy một lần để tạo commit rỗng và push lên `main`.
+GitHub **Recent deliveries** phải trả `2xx` cho sự kiện `push`; Jenkins tự tạo build mới với SHA vừa push và kết thúc SUCCESS.
+
+Khi phát hành mã mới, nhớ stage đủ file trước khi commit:
 
 ```sh
-git commit --allow-empty -m "ci: verify GitHub webhook trigger"
+git add .gitignore README.md app ansible monitoring terraform compose.yaml Jenkinsfile
+git diff --cached --stat
+git commit -m "describe your change"
 git push origin main
-git rev-parse HEAD
 ```
 
-Lưu SHA từ `git rev-parse HEAD` để đối chiếu với Jenkins. Sau khi push, kiểm tra lần lượt.
+Jenkins chỉ build mã đã push. Nếu Git chưa có tên/email hoặc chưa đăng nhập để push HTTPS, cấu hình danh tính Git và [xác thực GitHub](https://docs.github.com/en/get-started/git-basics/caching-your-github-credentials-in-git) trước.
 
-1. Trên GitHub, mở repo → **Settings → Webhooks**, chọn webhook Jenkins rồi mở **Recent deliveries**. Chọn delivery mới nhất có header `X-GitHub-Event: push`. Trong payload, kiểm tra `ref` là `refs/heads/main` và `after` trùng SHA vừa push. Trong **Response**, mã HTTP phải thuộc nhóm `2xx`, ví dụ `200`. [Xem webhook deliveries trên GitHub](https://docs.github.com/en/webhooks/testing-and-troubleshooting-webhooks/viewing-webhook-deliveries)
-2. Mở job `ledger` trong Jenkins và chờ build mới xuất hiện tự động. Xem **Console Output**, kiểm tra nguyên nhân kích hoạt liên quan đến GitHub push và dòng `Checking out Revision` trùng SHA vừa push.
-3. Chờ pipeline kết thúc với `Finished: SUCCESS`. Kiểm tra stage **Deploy and verify** trả `{"status":"ready"}`. Trên Docker Hub, cả `ledger-api` và `ledger-web` phải có tag trùng SHA commit.
-4. Mở Ledger và kiểm tra readiness từ máy bạn. Thay IP mẫu bằng IP public của App.
+## 7. Monitoring và Email
 
-```sh
-APP_URL=http://APP_PUBLIC_IP:8080
-curl -fsS --max-time 10 "$APP_URL/api/readyz"
-```
-
-Nếu delivery timeout, kiểm tra **Payload URL** dùng IP public hiện tại của Jenkins, Nginx đang chạy và Terraform đã áp dụng dải IP webhook GitHub cho cổng `8080`. Nếu trả lỗi chữ ký, kiểm tra webhook secret trong GitHub trùng với credential đã chọn ở Jenkins.
-
-Nếu delivery trả `2xx` nhưng chưa có build, kiểm tra job đã bật **GitHub hook trigger for GITScm polling**, URL repository đúng và **Branch Specifier** là `*/main`. Nếu build nằm trong hàng đợi, kiểm tra nút **Built-In Node** đang online và có executor rảnh.
-
-Sau khi kiểm tra đạt, mỗi lần phát hành hãy commit mã nguồn và push lên `main`. Jenkins sẽ build, test, push image và deploy. Playbook Ansible dùng để cài đặt và cấu hình server. Chạy lại toàn bộ playbook sẽ đồng thời triển khai Ledger từ commit `HEAD` trên máy bạn theo bước 3, vì vậy cần chọn đúng commit khi chạy lại.
-
-## 6. Monitoring và cảnh báo Email
-
-Cấu hình nằm trong `monitoring/`. Ansible chạy cAdvisor trên EC2 App, còn Prometheus, Grafana, Blackbox Exporter và Alertmanager chạy trên EC2 Monitoring. Node Exporter thu thập CPU/RAM/disk trên cả ba máy.
-
-| Đường dẫn | Chức năng |
-| --- | --- |
-| `monitoring/compose.yaml` | Stack trên EC2 Monitoring |
-| `monitoring/cadvisor/compose.yaml` | Metrics container trên EC2 App |
-| `monitoring/prometheus/` | Scrape targets theo inventory và alert rules |
-| `monitoring/grafana/` | Datasource Prometheus và dashboard Ledger |
-| `monitoring/alertmanager/` | Template cấu hình nhận alert và gửi Email |
-| `monitoring/email.yml.example` | Mẫu cấu hình SMTP |
-
-### Triển khai
-
-Nếu đã chạy Terraform và Ansible trước đó, áp dụng Security Group mới để EC2 Monitoring truy cập cAdvisor qua IP riêng, cổng `8082`. Chỉ Security Group Monitoring được phép vào cổng này.
+Lấy mật khẩu Grafana rồi mở tunnel trên máy cá nhân:
 
 ```sh
-cd terraform
-terraform plan -out=tfplan
-terraform apply tfplan
-cd ..
-```
-
-Commit và push thay đổi API, web và monitoring lên `main`. Chờ Jenkins build và deploy thành công để App có endpoint `http://APP_PUBLIC_IP:8080/metrics`. Nginx chuyển tiếp `/metrics` tới Express; `/api/readyz` vẫn dùng để kiểm tra database. API thu thập số request theo method/route/status code và histogram latency bằng [prom-client](https://github.com/prometheus/client_js). Health check và scrape `/metrics` không được tính vào lưu lượng ứng dụng.
-
-Để gửi Email, tạo file cấu hình SMTP trên máy bạn, sửa các giá trị thật và giới hạn quyền đọc.
-
-```sh
-cp monitoring/email.yml.example monitoring/email.yml
-chmod 600 monitoring/email.yml
-```
-
-| Biến trong `monitoring/email.yml` | Giá trị |
-| --- | --- |
-| `monitoring_email_enabled` | `true` để bật gửi Email |
-| `monitoring_smtp_smarthost` | SMTP host và port STARTTLS, ví dụ `smtp.gmail.com:587` |
-| `monitoring_smtp_from` | Địa chỉ gửi |
-| `monitoring_smtp_username` | Tài khoản SMTP |
-| `monitoring_smtp_password` | Mật khẩu SMTP hoặc App Password |
-| `monitoring_email_to` | Địa chỉ nhận |
-
-Nếu dùng Gmail, bật xác minh hai bước và tạo [App Password](https://support.google.com/accounts/answer/185833) nếu tài khoản hỗ trợ. Điền App Password vào `monitoring_smtp_password`. File `monitoring/email.yml` đã được `.gitignore` loại trừ; không đưa mật khẩu thật vào file mẫu. Có thể mã hóa file thật bằng `ansible-vault encrypt monitoring/email.yml`, sau đó thêm `--ask-vault-pass` vào lệnh playbook.
-
-Chạy ở thư mục gốc, sau khi đã cài Docker và Node Exporter theo bước 3. Lệnh sau chỉ cập nhật cAdvisor và stack monitoring, giữ nguyên phiên bản App đang chạy từ Jenkins.
-
-```sh
-ansible-playbook -i ansible/inventory/hosts.ini ansible/site.yml --tags monitoring
-```
-
-Ansible tự nạp `monitoring/email.yml` nếu file tồn tại. Khi chưa có file hoặc đặt `monitoring_email_enabled: false`, alert vẫn hoạt động và xuất hiện trong giao diện nhưng chưa gửi Email. Cấu hình SMTP trên EC2 được bảo vệ bằng quyền `0600`; Ansible ẩn nội dung secret khỏi log. Alertmanager dùng SMTP có TLS; xem [cấu hình Email của Alertmanager](https://prometheus.io/docs/alerting/latest/configuration/#email_config).
-
-### Truy cập và kiểm tra
-
-Thay IP bằng public IP của EC2 Monitoring từ Terraform. Lệnh tunnel giữ terminal chạy; mở trình duyệt ở terminal khác hoặc cửa sổ khác.
-
-```sh
-MONITORING_PUBLIC_IP=MONITORING_PUBLIC_IP_HERE
 ssh -i ~/.ssh/ledger-devops "ubuntu@$MONITORING_PUBLIC_IP" \
   'sudo sed -n "s/^GRAFANA_ADMIN_PASSWORD=//p" /opt/ledger-monitoring/.env'
 
@@ -319,64 +263,69 @@ ssh -i ~/.ssh/ledger-devops -N \
   -L 9093:127.0.0.1:9093 "ubuntu@$MONITORING_PUBLIC_IP"
 ```
 
-- Grafana: `http://localhost:3000`, username `admin`, mật khẩu vừa lấy. Datasource **Prometheus** được tự tạo với URL nội bộ `http://prometheus:9090`.
-- Prometheus: `http://localhost:9090/targets`. Các job `node` (ba EC2), `ledger-api`, `cadvisor`, `ledger-http` và `prometheus` phải **UP**. Mục **Alerts** hiển thị năm rule.
-- Alertmanager: `http://localhost:9093`. Xem các cảnh báo đang firing và silence khi cần.
+Giữ tunnel chạy, truy cập:
 
-Trong Grafana, mở **Dashboards**:
+| Dịch vụ | URL | Kiểm tra |
+| --- | --- | --- |
+| Grafana | `http://localhost:3000` | Đăng nhập `admin` và mật khẩu vừa lấy |
+| Prometheus | `http://localhost:9090/targets` | `node` (3 EC2), `ledger-api`, `cadvisor`, `ledger-http`, `prometheus` đều UP |
+| Alertmanager | `http://localhost:9093` | Xem các alert đang firing |
 
-1. **Node Exporter Full**, dashboard ID [1860](https://grafana.com/grafana/dashboards/1860-node-exporter-full/): Ansible tự tải revision 37 và gắn datasource Prometheus. Chọn job `node` và từng EC2 để xem CPU/RAM/disk. Dashboard dùng collector mặc định; một số panel systemd/process có thể không có dữ liệu.
-2. **Ledger App**: request/giây theo route, tỷ lệ HTTP `5xx`, p95 latency, mã HTTP, CPU và RAM theo container.
-3. **Ledger EC2**: dashboard tổng quan CPU/RAM/disk và readiness đã có trước đó.
+Grafana tự có datasource Prometheus và ba dashboard: **Node Exporter Full (1860)**, **Ledger EC2**, **Ledger App**. Dashboard App hiển thị request rate, error rate, p95 latency và tài nguyên container. Thao tác trên web để tạo request rồi chờ khoảng 30 giây cho Prometheus scrape.
 
-Tạo lưu lượng bằng thao tác trên web hoặc chạy lệnh sau trong terminal khác. Điền public IP thật của App.
+Các alert gồm CPU > 80%, readiness lỗi, target DOWN, HTTP 5xx > 5% và p95 > 1 giây. Hai alert error rate/latency yêu cầu ít nhất 20 request trong 5 phút.
 
-```sh
-APP_URL=http://APP_PUBLIC_IP:8080
-for i in $(seq 1 30); do
-  curl -fsS "$APP_URL/api/transaction" >/dev/null
-  sleep 1
-done
-curl -fsS "$APP_URL/metrics" | grep '^ledger_http_requests_total'
-```
-
-Chờ ít nhất hai lần scrape (khoảng 30 giây); dashboard dùng cửa sổ 5 phút. Request rate/error rate chỉ xuất hiện sau khi có request thực. p95 trống khi không có lưu lượng là bình thường. Nếu `ledger-api` báo lỗi parse hoặc `/metrics` trả HTML, kiểm tra Jenkins đã deploy cả API lẫn web của commit mới.
-
-### Alert và kiểm tra Email
-
-| Alert | Điều kiện |
-| --- | --- |
-| `HighHostCPU` | CPU > 80% liên tục 5 phút, tính theo cửa sổ 5 phút |
-| `LedgerNotReady` | Readiness lỗi hoặc probe không scrape được liên tục 2 phút |
-| `MetricsTargetDown` | Node Exporter, API metrics hoặc cAdvisor không scrape được 2 phút |
-| `LedgerHighErrorRate` | HTTP `5xx` > 5% trong cửa sổ 5 phút, kéo dài 5 phút |
-| `LedgerHighLatency` | p95 > 1 giây trong cửa sổ 5 phút, kéo dài 5 phút |
-
-Hai alert ứng dụng yêu cầu ít nhất 20 request trong 5 phút để tránh cảnh báo từ một vài request đơn lẻ. Alertmanager gom alert trong 30 giây trước lần gửi đầu, nhắc lại sau 4 giờ và gửi Email khi đã phục hồi.
-
-Để kiểm tra tuyến gửi Email mà không dừng App, chạy lệnh sau trên máy bạn khi tunnel còn mở. Đây là alert thử được gửi trực tiếp vào Alertmanager, tự hết hạn sau 2 phút; nó không kiểm tra điều kiện CPU/latency của Prometheus.
+Thử Email trong terminal khác khi tunnel còn mở:
 
 ```sh
 jq -n --arg end "$(date -u -d '+2 minutes' +%Y-%m-%dT%H:%M:%SZ)" \
-  '[{labels:{alertname:"EmailSmokeTest",instance:"manual-test",severity:"warning"},annotations:{summary:"Ledger monitoring email test"},endsAt:$end}]' |
+  '[{labels:{alertname:"EmailSmokeTest",instance:"manual-test",severity:"warning"},annotations:{summary:"Ledger email test"},endsAt:$end}]' |
   curl -fsS -H 'Content-Type: application/json' --data-binary @- \
     http://localhost:9093/api/v2/alerts
 ```
 
-Kiểm tra alert xuất hiện trong Alertmanager và Email đến sau khoảng 30 giây, kể cả thư mục Spam. Nếu chưa nhận, xác nhận đã bật Email và chạy lại playbook sau khi sửa SMTP, rồi xem log trên EC2 Monitoring.
+Alert thử tự hết hạn sau 2 phút. Kiểm tra Email sau khoảng 30 giây, kể cả Spam. Thử nghiệm này kiểm tra tuyến gửi Email, không kiểm tra điều kiện CPU/latency.
+
+## 8. Cập nhật và lỗi thường gặp
+
+Để chỉ cập nhật monitoring/SMTP, chạy từ gốc repo:
+
+```sh
+ansible-playbook -i ansible/inventory/hosts.ini --private-key ~/.ssh/ledger-devops \
+  ansible/site.yml --tags monitoring
+```
+
+Chạy lại toàn bộ playbook sẽ đồng thời triển khai App từ `HEAD` máy bạn. Sau khi bật CI/CD, dùng Jenkins để phát hành App.
+
+| Lỗi | Cách xử lý |
+| --- | --- |
+| SSH timeout | Kiểm tra public IP, EC2 Running, `app_allowed_cidr` và rule 22 đã apply |
+| `Permission denied (publickey)` | Dùng đúng key/user `ubuntu`; Jenkins phải dùng khóa deploy đã cài lên App |
+| Host key verification | Ping với `accept-new` ở lần đầu; nếu EC2 được tạo lại, xác minh rồi cập nhật host key |
+| `/metrics` trả HTML | Commit/push đầy đủ API, Dockerfile, dependency và Nginx; chờ Jenkins deploy bản mới |
+| cAdvisor timeout từ Monitoring | Kiểm tra container healthy, bind App private IP và rule 8082 từ Security Group Monitoring |
+| Alert còn FIRING | Xem target/điều kiện nào còn lỗi; khi phục hồi, chờ lần đánh giá tiếp theo |
+| GitHub trả 2xx nhưng không build | Kiểm tra trigger, URL repo, branch `*/main`, commit mới và executor |
+| `No such property: docker` | Cài plugin Docker Pipeline |
+| Truy cập Monitoring public IP bị timeout | Dùng SSH tunnel; các giao diện chỉ bind `127.0.0.1` |
+| Không nhận Email | Kiểm tra SMTP/App Password, chạy lại monitoring và xem log Alertmanager |
+
+Đọc log Email:
 
 ```sh
 ssh -i ~/.ssh/ledger-devops "ubuntu@$MONITORING_PUBLIC_IP" \
   'cd /opt/ledger-monitoring && sudo docker compose logs --tail=100 alertmanager'
 ```
 
-Lỗi xác thực thường do tài khoản/App Password; timeout thường liên quan DNS, kết nối SMTP hoặc port. Stack dùng port `587` để tránh phụ thuộc SMTP port `25` trên EC2.
+Nếu IP máy bạn đổi, sửa `app_allowed_cidr` và chạy lại Terraform plan/apply trong `terraform/`. Nếu tạo lại EC2, cập nhật inventory, biến Jenkins, khóa deploy/host key và webhook URL.
 
-## 7. Xóa hạ tầng
+## 9. Xóa hạ tầng
 
-Sao lưu dữ liệu cần giữ trước khi xóa hạ tầng. Giữ Terraform state để Terraform theo dõi tài nguyên đã tạo, rồi xem danh sách tài nguyên trước khi xác nhận.
+Sao lưu dữ liệu trước khi xóa: Docker volumes nằm trên EC2 và sẽ mất khi đĩa EC2 bị xóa. Terraform hiện dùng state local; giữ state để quản lý đúng tài nguyên.
 
 ```sh
 cd terraform
 terraform destroy
 ```
+
+Không commit SSH private key, `monitoring/email.yml`, inventory thật, `.env` hoặc Terraform state/tfvars. Các file cấu hình riêng đã được `.gitignore` ở gốc loại trừ. Đóng tunnel bằng `Ctrl+C` khi dùng xong.
