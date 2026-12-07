@@ -163,8 +163,15 @@ Mở terminal khác, đặt lại ba biến IP ở trên, rồi tạo khóa riê
 
 ```sh
 ssh-keygen -t rsa -b 4096 -f ~/.ssh/ledger-jenkins-deploy
-ssh-copy-id -i ~/.ssh/ledger-jenkins-deploy.pub \
+ssh-copy-id -f -i ~/.ssh/ledger-jenkins-deploy.pub \
   -o IdentityFile="$HOME/.ssh/ledger-devops" "ubuntu@$APP_PUBLIC_IP"
+```
+
+Tùy chọn `-f` bỏ qua bước lọc khóa đã cài, vì kết nối bằng khóa quản trị có thể khiến `ssh-copy-id` bỏ qua khóa deploy. Chạy lệnh thêm khóa một lần, rồi kiểm tra khóa deploy đăng nhập được và trả về `ubuntu`.
+
+```sh
+ssh -o IdentitiesOnly=yes -i ~/.ssh/ledger-jenkins-deploy \
+  "ubuntu@$APP_PUBLIC_IP" 'whoami'
 ```
 
 Đọc host key qua kết nối SSH quản trị vào App và lưu khóa đó cho Jenkins theo IP riêng của App. Lặp lại bước này nếu bạn dựng lại EC2 App.
@@ -202,9 +209,46 @@ Trong **Manage Jenkins → System**, thêm hai biến ở **Global properties �
 3. Trong **Manage Jenkins → System → GitHub**, mở **Advanced**, chọn **Add shared secret** và chọn credential `github-webhook-secret`. Chọn thuật toán SHA-256 nếu Jenkins hiển thị lựa chọn. [Cấu hình shared secret của Jenkins GitHub plugin](https://github.com/jenkinsci/github-plugin/blob/master/src/main/resources/org/jenkinsci/plugins/github/config/GitHubPluginConfig/config.groovy)
 4. Trong GitHub, vào **Settings → Webhooks → Add webhook**. Điền **Payload URL** là `http://JENKINS_PUBLIC_IP:8080/github-webhook/`, **Content type** là `application/json` và **Secret** là cùng chuỗi đã lưu trong Jenkins. Chọn **Just the push event** và bật **Active**. Nginx chỉ chuyển tiếp yêu cầu `POST` tới đường dẫn webhook. Security Group chỉ cho phép IPv4 webhook của GitHub vào cổng này. URL lab dùng HTTP. Khi có tên miền và chứng chỉ, GitHub khuyến nghị HTTPS. [Tạo webhook trên GitHub](https://docs.github.com/en/webhooks/using-webhooks/creating-webhooks) · [Khuyến nghị bảo mật webhook](https://docs.github.com/en/webhooks/using-webhooks/best-practices-for-using-webhooks)
 5. Chọn **Build Now** một lần. Trong **Console Output**, kiểm tra Jenkins checkout, build web, chạy test API/web, push hai image theo tag commit, deploy và nhận HTTP 200 từ `/api/readyz`. Pipeline dùng lại `/opt/ledger-app/.env` và volume MySQL của Compose project `ledger-app` do Ansible tạo.
-6. Push một commit mới lên `main`. Kiểm tra GitHub **Recent deliveries** có sự kiện `push` trả `2xx` và Jenkins tự tạo build cho commit mới. Nếu delivery timeout, đối chiếu IP EC2 Jenkins và Security Group. Nếu có `2xx` nhưng job chưa chạy, kiểm tra trigger, URL repo và nhánh trong SCM.
+6. Sau khi build thủ công thành công, kiểm tra webhook theo hướng dẫn dưới đây.
 
-Sau khi bật CI/CD, dùng Jenkins để phát hành Ledger. Chạy lại toàn bộ playbook Ansible sẽ triển khai `HEAD` từ máy bạn theo bước 3.
+### Kiểm tra push tự động kích hoạt Jenkins
+
+Chạy trong thư mục gốc của repo trên máy bạn. Kiểm tra đang ở nhánh `main` bằng `git branch --show-current`. Nếu có thay đổi muốn phát hành, commit các file đó trước. Có thể dùng chính thay đổi README để thử webhook.
+
+```sh
+git branch --show-current
+git status
+git add README.md
+git commit -m "docs: document GitHub webhook verification"
+git push origin main
+git rev-parse HEAD
+```
+
+Nếu repo đã sạch và chỉ muốn thử webhook, chạy một lần để tạo commit rỗng và push lên `main`.
+
+```sh
+git commit --allow-empty -m "ci: verify GitHub webhook trigger"
+git push origin main
+git rev-parse HEAD
+```
+
+Lưu SHA từ `git rev-parse HEAD` để đối chiếu với Jenkins. Sau khi push, kiểm tra lần lượt.
+
+1. Trên GitHub, mở repo → **Settings → Webhooks**, chọn webhook Jenkins rồi mở **Recent deliveries**. Chọn delivery mới nhất có header `X-GitHub-Event: push`. Trong payload, kiểm tra `ref` là `refs/heads/main` và `after` trùng SHA vừa push. Trong **Response**, mã HTTP phải thuộc nhóm `2xx`, ví dụ `200`. [Xem webhook deliveries trên GitHub](https://docs.github.com/en/webhooks/testing-and-troubleshooting-webhooks/viewing-webhook-deliveries)
+2. Mở job `ledger` trong Jenkins và chờ build mới xuất hiện tự động. Xem **Console Output**, kiểm tra nguyên nhân kích hoạt liên quan đến GitHub push và dòng `Checking out Revision` trùng SHA vừa push.
+3. Chờ pipeline kết thúc với `Finished: SUCCESS`. Kiểm tra stage **Deploy and verify** trả `{"status":"ready"}`. Trên Docker Hub, cả `ledger-api` và `ledger-web` phải có tag trùng SHA commit.
+4. Mở Ledger và kiểm tra readiness từ máy bạn. Thay IP mẫu bằng IP public của App.
+
+```sh
+APP_URL=http://APP_PUBLIC_IP:8080
+curl -fsS --max-time 10 "$APP_URL/api/readyz"
+```
+
+Nếu delivery timeout, kiểm tra **Payload URL** dùng IP public hiện tại của Jenkins, Nginx đang chạy và Terraform đã áp dụng dải IP webhook GitHub cho cổng `8080`. Nếu trả lỗi chữ ký, kiểm tra webhook secret trong GitHub trùng với credential đã chọn ở Jenkins.
+
+Nếu delivery trả `2xx` nhưng chưa có build, kiểm tra job đã bật **GitHub hook trigger for GITScm polling**, URL repository đúng và **Branch Specifier** là `*/main`. Nếu build nằm trong hàng đợi, kiểm tra nút **Built-In Node** đang online và có executor rảnh.
+
+Sau khi kiểm tra đạt, mỗi lần phát hành hãy commit mã nguồn và push lên `main`. Jenkins sẽ build, test, push image và deploy. Playbook Ansible dùng để cài đặt và cấu hình server. Chạy lại toàn bộ playbook sẽ đồng thời triển khai Ledger từ commit `HEAD` trên máy bạn theo bước 3, vì vậy cần chọn đúng commit khi chạy lại.
 
 ## 6. Xóa hạ tầng
 
